@@ -1,0 +1,30 @@
+name: ydreasonrevised
+
+on:
+  workflow_dispatch:
+    inputs:
+      note:
+        description: 'cron-job.org 15:30 触发（周一至五）'
+        required: false
+
+jobs:
+  revise:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - name: Run revise
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_S3_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_S3_SECRET_ACCESS_KEY }}
+          AGNES_API_KEY: ${{ secrets.AGNES_API_KEY }}
+          AGNES_API_KEY_BACKUP: ${{ secrets.AGNES_API_KEY_BACKUP }}
+          CF_ZONE_ID: ${{ secrets.CF_ZONE_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CDN_BASE: 'https://ashare.ldragon.xyz'
+        run: python revise.py
