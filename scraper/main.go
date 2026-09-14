@@ -909,22 +909,7 @@ func clickTabAllActions(page *rod.Page) bool {
 	for round := 1; round <= 3; round++ {
 		fmt.Printf("  第 %d/%d 轮尝试\n", round, 3)
 
-		// 方式1：JS 查找可见标签并派发完整事件序列
-		res, err := page.Eval(jsClickAllActionsTab)
-		if err == nil && res.Value.Get("ok").Bool() {
-			fmt.Printf("  ✅ JS 已点击标签（class=%s）\n", res.Value.Get("className").String())
-		} else if err == nil {
-			fmt.Printf("  ⚠️ JS 未找到可点击标签（原因：%s）\n", res.Value.Get("reason").String())
-		} else {
-			fmt.Printf("  ⚠️ JS 执行异常: %v\n", err)
-		}
-
-		if waitModulesLoaded(page, 3*time.Second) {
-			fmt.Println("  ✅ 「全部异动解析」内容已加载")
-			return true
-		}
-
-		// 方式2：rod 可信鼠标事件兜底
+		// 直接用 rod 原生鼠标点击（CDP 可信事件），不走 JS 构造函数
 		if rodClickVisibleTab(page, tabText) {
 			fmt.Println("  ✅ 已通过可信鼠标事件点击标签")
 		}

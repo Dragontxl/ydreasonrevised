@@ -79,7 +79,7 @@ jobs:
           fi
           
           # 2. 从 R2 读取 cookies
-          echo "[2/2] 从 R2 读取 jiuyan cookies..."
+          echo "[2/3] 从 R2 读取 jiuyan cookies..."
           mkdir -p /tmp/jiuyan
           python3 -c "
           import boto3, os, sys, json, time
