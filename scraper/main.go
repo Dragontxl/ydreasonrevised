@@ -948,8 +948,8 @@ func waitModulesLoaded(page *rod.Page, timeout time.Duration) bool {
 	return false
 }
 
-// rodClickVisibleTab 用 JS 找到标签并 click()，完全绕过 PointerEvent 构造函数
-// 注意: page.Eval() 期望函数表达式，rod 会自动调用 .apply()，不要写 IIFE
+// rodClickVisibleTab 用 JS 找到标签并用 Event 构造函数派发点击事件
+// 注意: page.Eval() 期望函数表达式，rod 会自动调用 .apply()
 func rodClickVisibleTab(page *rod.Page, tabText string) bool {
 	jsClick := `function() {
 		var want = '全部异动解析';
@@ -966,7 +966,8 @@ func rodClickVisibleTab(page *rod.Page, tabText string) bool {
 				var cs = window.getComputedStyle(el);
 				if (r.width > 1 && r.height > 1 && cs.display !== 'none' && cs.visibility !== 'hidden' && el.offsetParent !== null) {
 					el.scrollIntoView({block: 'center'});
-					el.click();
+					// 用 Event 构造函数（比 MouseEvent/PointerEvent 兼容性更好）
+					el.dispatchEvent(new Event('click', {bubbles: true, cancelable: true}));
 					return {clicked: true, tabs: found};
 				}
 			}
