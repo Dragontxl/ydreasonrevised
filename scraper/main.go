@@ -623,7 +623,7 @@ func safeClickExpandBlocks(page *rod.Page) {
 	time.Sleep(2 * time.Second)
 
 	// 使用JavaScript直接执行点击
-	jsCode := `
+	jsCode := `(function() {
 		var __clickCount = 0;
 		var __expandButtons = document.querySelectorAll('.expand-action');
 		for (var __i = 0; __i < __expandButtons.length; __i++) {
@@ -634,8 +634,8 @@ func safeClickExpandBlocks(page *rod.Page) {
 				__clickCount++;
 			}
 		}
-		__clickCount;
-	`
+		return __clickCount;
+	})()`
 
 	result, err := page.Eval(jsCode)
 	if err == nil {
@@ -909,9 +909,18 @@ func clickTabAllActions(page *rod.Page) bool {
 	for round := 1; round <= 3; round++ {
 		fmt.Printf("  第 %d/%d 轮尝试\n", round, 3)
 
-		// 直接用 rod 原生鼠标点击（CDP 可信事件），不走 JS 构造函数
+		// 直接用 JS 找标签并 click()
 		if rodClickVisibleTab(page, tabText) {
-			fmt.Println("  ✅ 已通过可信鼠标事件点击标签")
+			fmt.Println("  ✅ 已点击标签")
+		} else {
+			fmt.Println("  ⚠️ 未找到可点击的标签")
+		}
+
+		// 打印当前 li.module 数量
+		time.Sleep(1 * time.Second)
+		res, err := page.Eval(`() => document.querySelectorAll('li.module').length`)
+		if err == nil {
+			fmt.Printf("  📊 当前 li.module 数量: %d\n", res.Value.Int())
 		}
 
 		if waitModulesLoaded(page, 3*time.Second) {
@@ -944,26 +953,34 @@ func rodClickVisibleTab(page *rod.Page, tabText string) bool {
 	jsClick := `(function() {
 		var want = '全部异动解析';
 		var els = document.querySelectorAll('.yd-tabs_item, [class*="tabs_item"], [class*="tab-item"], div, span, li, a');
+		var found = [];
 		for (var i = 0; i < els.length; i++) {
 			var el = els[i];
 			var t = (el.textContent || '').replace(/\s+/g, '');
+			if (t.length > 0 && t.length < 30) {
+				found.push(t);
+			}
 			if (t === want || (t.indexOf(want) !== -1 && (t.length - want.length) <= 8)) {
 				var r = el.getBoundingClientRect();
 				var cs = window.getComputedStyle(el);
 				if (r.width > 1 && r.height > 1 && cs.display !== 'none' && cs.visibility !== 'hidden' && el.offsetParent !== null) {
 					el.scrollIntoView({block: 'center'});
 					el.click();
-					return true;
+					return {clicked: true, tabs: found};
 				}
 			}
 		}
-		return false;
+		return {clicked: false, tabs: found};
 	})()`
 	res, err := page.Eval(jsClick)
 	if err != nil {
+		fmt.Printf("  ⚠️ rodClick JS 执行异常: %v\n", err)
 		return false
 	}
-	return res.Value.Bool()
+	clicked := res.Value.Get("clicked").Bool()
+	tabs := res.Value.Get("tabs").Str()
+	fmt.Printf("  📋 找到的标签文本: %s\n", tabs)
+	return clicked
 }
 
 // jsClickAllActionsTab 页面内查找「全部异动解析」并点击的脚本：
