@@ -17,7 +17,7 @@
   ALERT_SMTP_PASS        授权码
   ALERT_TO               收件人
 """
-import os, csv, json, io, datetime, time, re, smtplib
+import os, csv, json, io, datetime, time, re, smtplib, sys
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 import boto3, openpyxl, requests
@@ -587,11 +587,60 @@ def generate_pub_csv(master):
     return ('\ufeff' + out.getvalue()).encode('utf-8')
 
 
+# ─── 交易日判断（东方财富财经早餐） ─────────────────────
+
+def is_trading_day():
+    """判断今天是否为交易日：调东方财富财经早餐API，标题含'早餐'+今日日期 → 交易日"""
+    import re as _re
+    now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
+    month, day = now.month, now.day
+    cn_dates = [f'{month}月{day}日', f'{month:02d}月{day:02d}日']
+
+    try:
+        req_id = f'{int(time.time()*1000)}-{os.urandom(4).hex()}'
+        url = (
+            f'https://np-listapi.eastmoney.com/comm/web/getNewsByColumns'
+            f'?client=web&biz=web_news_col&column=344&order=1&needInteractData=0'
+            f'&page_index=1&page_size=100&req_trace={req_id}'
+            f'&fields=code,showTime,title,mediaName,summary,image,url,uniqueUrl,Np_dst'
+            f'&types=1,20&callback=_emcb'
+        )
+        resp = requests.get(url, headers={'Referer': 'https://finance.eastmoney.com/a/ccjdd.html'}, timeout=10)
+        if not resp.ok:
+            raise Exception(f'HTTP {resp.status_code}')
+        body = resp.text.strip()
+        body = body[len('_emcb('):-1] if body.startswith('_emcb(') else body
+        body = body.rstrip(';')
+        data = json.loads(body)
+        items = data.get('data', {}).get('list', [])
+        for item in items:
+            title = item.get('title', '')
+            if '早餐' not in title:
+                continue
+            for cd in cn_dates:
+                if cd in title:
+                    return True
+        return False
+    except Exception as e:
+        print(f'[交易日] 判定接口异常: {e}')
+        raise
+
+
 # ─── 主流程 ──────────────────────────────────────────────
 
 def main():
     print(f'[盘后精修 v2] 日期: {DATE}')
     start_time = time.time()
+
+    # 交易日判断
+    try:
+        trading = is_trading_day()
+        if not trading:
+            print('非交易日，正常退出')
+            return
+    except Exception as e:
+        print(f'交易日判定失败: {e}')
+        sys.exit(1)
 
     try:
         panzh_key = f'yd_reason/yd_reason_today/{DATE}_yd_reason_today_panzh.csv'
