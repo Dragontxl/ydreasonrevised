@@ -20,7 +20,7 @@
 import os, csv, json, io, datetime, time, re, smtplib, sys
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-import boto3, openpyxl, requests
+import requests
 
 # ─── 配置 ───────────────────────────────────────────────
 DATE = os.environ.get('DATE') or datetime.datetime.now(
@@ -39,6 +39,7 @@ s3 = None
 def get_s3():
     global s3
     if s3 is None:
+        import boto3
         s3 = boto3.client('s3', endpoint_url=R2_ENDPOINT,
             aws_access_key_id=os.environ['R2_ACCESS_KEY_ID'],
             aws_secret_access_key=os.environ['R2_SECRET_ACCESS_KEY'])
@@ -270,6 +271,7 @@ def load_jiuyan(date):
     工作流会在 revise.py 之前自动采集并上传到 R2。
     如果 R2 无文件，说明采集失败或未配置 JIUYAN_COOKIES。
     """
+    import openpyxl
     key = f'yd_reason/yd_jiuyan/{date}_yd_jiuyan.xlsx'
     data = r2_get(key)
     if data is None:
