@@ -909,23 +909,33 @@ func clickTabAllActions(page *rod.Page) bool {
 	for round := 1; round <= 3; round++ {
 		fmt.Printf("  第 %d/%d 轮尝试\n", round, 3)
 
-		// 直接用 JS 找标签并 click()
+		// 用 CDP 可信鼠标事件点击
 		if rodClickVisibleTab(page, tabText) {
 			fmt.Println("  ✅ 已点击标签")
 		} else {
 			fmt.Println("  ⚠️ 未找到可点击的标签")
 		}
 
-		// 打印当前 li.module 数量
-		time.Sleep(1 * time.Second)
-		res, err := page.Eval(`() => document.querySelectorAll('li.module').length`)
-		if err == nil {
-			fmt.Printf("  📊 当前 li.module 数量: %d\n", res.Value.Int())
-		}
-
-		if waitModulesLoaded(page, 3*time.Second) {
+		// 等待内容加载（5秒）
+		if waitForContent(page, 5*time.Second) {
 			fmt.Println("  ✅ 「全部异动解析」内容已加载")
 			return true
+		}
+
+		// 打印当前状态
+		res, err := page.Eval(`function() {
+			return {
+				modules: document.querySelectorAll('li.module').length,
+				tabs: document.querySelectorAll('.yd-tabs_item').length,
+				url: location.href,
+				title: document.title
+			};
+		}`)
+		if err == nil {
+			fmt.Printf("  📊 状态: modules=%d, tabs=%d, url=%s\n",
+				res.Value.Get("modules").Int(),
+				res.Value.Get("tabs").Int(),
+				res.Value.Get("url").Str())
 		}
 
 		time.Sleep(2 * time.Second)
@@ -948,41 +958,72 @@ func waitModulesLoaded(page *rod.Page, timeout time.Duration) bool {
 	return false
 }
 
-// rodClickVisibleTab 用 JS 找到标签并用 Event 构造函数派发点击事件
-// 注意: page.Eval() 期望函数表达式，rod 会自动调用 .apply()
+// waitForContent 等待页面内容出现，检查多种选择器
+func waitForContent(page *rod.Page, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		time.Sleep(1 * time.Second)
+		res, err := page.Eval(`function() {
+			var m = document.querySelectorAll('li.module').length;
+			var b = document.querySelectorAll('.block-item, .module-item, [class*="module"]').length;
+			return {modules: m, blocks: b, height: document.body.scrollHeight};
+		}`)
+		if err == nil {
+			m := res.Value.Get("modules").Int()
+			b := res.Value.Get("blocks").Int()
+			h := res.Value.Get("height").Int()
+			if m > 0 || b > 0 {
+				fmt.Printf("  📊 检测到内容: modules=%d, blocks=%d, height=%d\n", m, b, h)
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// rodClickVisibleTab 用 rod CDP 可信鼠标事件点击标签（isTrusted=true，Vue 能识别）
 func rodClickVisibleTab(page *rod.Page, tabText string) bool {
-	jsClick := `function() {
+	// 用 JS 精确定位目标元素的坐标，再用 CDP Move + Click 派发可信事件
+	jsLocate := `function() {
 		var want = '全部异动解析';
-		var els = document.querySelectorAll('.yd-tabs_item, [class*="tabs_item"], [class*="tab-item"], div, span, li, a');
-		var found = [];
+		var els = document.querySelectorAll('.yd-tabs_item');
 		for (var i = 0; i < els.length; i++) {
 			var el = els[i];
 			var t = (el.textContent || '').replace(/\s+/g, '');
-			if (t.length > 0 && t.length < 30) {
-				found.push(t);
-			}
 			if (t === want || (t.indexOf(want) !== -1 && (t.length - want.length) <= 8)) {
 				var r = el.getBoundingClientRect();
 				var cs = window.getComputedStyle(el);
 				if (r.width > 1 && r.height > 1 && cs.display !== 'none' && cs.visibility !== 'hidden' && el.offsetParent !== null) {
-					el.scrollIntoView({block: 'center'});
-					// 用 Event 构造函数（比 MouseEvent/PointerEvent 兼容性更好）
-					el.dispatchEvent(new Event('click', {bubbles: true, cancelable: true}));
-					return {clicked: true, tabs: found};
+					return {x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, text: t};
 				}
 			}
 		}
-		return {clicked: false, tabs: found};
+		return null;
 	}`
-	res, err := page.Eval(jsClick)
+	res, err := page.Eval(jsLocate)
 	if err != nil {
-		fmt.Printf("  ⚠️ rodClick JS 执行异常: %v\n", err)
+		fmt.Printf("  ⚠️ rodClick JS 异常: %v\n", err)
 		return false
 	}
-	clicked := res.Value.Get("clicked").Bool()
-	tabs := res.Value.Get("tabs").Str()
-	fmt.Printf("  📋 找到的标签文本: %s\n", tabs)
-	return clicked
+	if res.Value.String() == "null" || res.Value.String() == "" {
+		return false
+	}
+	x := res.Value.Get("x").Num()
+	y := res.Value.Get("y").Num()
+	text := res.Value.Get("text").Str()
+	fmt.Printf("  🎯 定位到标签: text=%s, pos=(%.0f, %.0f)\n", text, x, y)
+
+	// 用 CDP Input.dispatchMouseEvent 派发可信事件序列
+	if err := page.Mouse.MoveTo(proto.Point{X: x, Y: y}); err != nil {
+		fmt.Printf("  ⚠️ 鼠标移动失败: %v\n", err)
+		return false
+	}
+	time.Sleep(100 * time.Millisecond)
+	if err := page.Mouse.Click(proto.InputMouseButtonLeft, 1); err != nil {
+		fmt.Printf("  ⚠️ 鼠标点击失败: %v\n", err)
+		return false
+	}
+	return true
 }
 
 // jsClickAllActionsTab 页面内查找「全部异动解析」并点击的脚本：
