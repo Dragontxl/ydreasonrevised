@@ -939,35 +939,31 @@ func waitModulesLoaded(page *rod.Page, timeout time.Duration) bool {
 	return false
 }
 
-// rodClickVisibleTab 在常见标签选择器中查找可见且文本匹配的元素，用 CDP 真实鼠标点击
+// rodClickVisibleTab 用 JS 找到标签并 click()，完全绕过 PointerEvent 构造函数
 func rodClickVisibleTab(page *rod.Page, tabText string) bool {
-	selectors := []string{".yd-tabs_item", "[class*='tabs_item']", "[class*='tab-item']"}
-	for _, sel := range selectors {
-		els, err := page.Elements(sel)
-		if err != nil {
-			continue
-		}
-		for _, el := range els {
-			visible, err := el.Visible()
-			if err != nil || !visible {
-				continue
-			}
-			txt, err := el.Text()
-			if err != nil {
-				continue
-			}
-			// 归一化所有空白字符，兼容换行/缩进/角标数字
-			if !strings.Contains(strings.Join(strings.Fields(txt), ""), tabText) {
-				continue
-			}
-			_ = el.ScrollIntoView()
-			time.Sleep(300 * time.Millisecond)
-			if err := el.Click(proto.InputMouseButtonLeft, 1); err == nil {
-				return true
+	jsClick := `(function() {
+		var want = '全部异动解析';
+		var els = document.querySelectorAll('.yd-tabs_item, [class*="tabs_item"], [class*="tab-item"], div, span, li, a');
+		for (var i = 0; i < els.length; i++) {
+			var el = els[i];
+			var t = (el.textContent || '').replace(/\s+/g, '');
+			if (t === want || (t.indexOf(want) !== -1 && (t.length - want.length) <= 8)) {
+				var r = el.getBoundingClientRect();
+				var cs = window.getComputedStyle(el);
+				if (r.width > 1 && r.height > 1 && cs.display !== 'none' && cs.visibility !== 'hidden' && el.offsetParent !== null) {
+					el.scrollIntoView({block: 'center'});
+					el.click();
+					return true;
+				}
 			}
 		}
+		return false;
+	})()`
+	res, err := page.Eval(jsClick)
+	if err != nil {
+		return false
 	}
-	return false
+	return res.Value.Bool()
 }
 
 // jsClickAllActionsTab 页面内查找「全部异动解析」并点击的脚本：
