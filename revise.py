@@ -174,11 +174,12 @@ def get_conceptmatch():
         line = line.strip()
         if not line or line.startswith('#'):
             continue
-        if ':' in line:
-            keyword, meanings = line.split(':', 1)
+        sep = '：' if '：' in line else ':' if ':' in line else None
+        if sep:
+            keyword, meanings = line.split(sep, 1)
             entries.append({
                 'keyword': keyword.strip(),
-                'meanings': [m.strip() for m in meanings.split('，') if m.strip()]
+                'meanings': [m.strip() for m in meanings.replace('，', ',').split(',') if m.strip()]
             })
     _conceptmatch_cache = entries
     return entries
