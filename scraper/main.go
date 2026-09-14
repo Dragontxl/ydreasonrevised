@@ -622,8 +622,8 @@ func safeClickExpandBlocks(page *rod.Page) {
 	// 等待页面稳定
 	time.Sleep(2 * time.Second)
 
-	// 使用JavaScript直接执行点击
-	jsCode := `(function() {
+	// 使用JavaScript直接执行点击（函数表达式，rod 自动调用）
+	jsCode := `function() {
 		var __clickCount = 0;
 		var __expandButtons = document.querySelectorAll('.expand-action');
 		for (var __i = 0; __i < __expandButtons.length; __i++) {
@@ -635,7 +635,7 @@ func safeClickExpandBlocks(page *rod.Page) {
 			}
 		}
 		return __clickCount;
-	})()`
+	}`
 
 	result, err := page.Eval(jsCode)
 	if err == nil {
@@ -949,8 +949,9 @@ func waitModulesLoaded(page *rod.Page, timeout time.Duration) bool {
 }
 
 // rodClickVisibleTab 用 JS 找到标签并 click()，完全绕过 PointerEvent 构造函数
+// 注意: page.Eval() 期望函数表达式，rod 会自动调用 .apply()，不要写 IIFE
 func rodClickVisibleTab(page *rod.Page, tabText string) bool {
-	jsClick := `(function() {
+	jsClick := `function() {
 		var want = '全部异动解析';
 		var els = document.querySelectorAll('.yd-tabs_item, [class*="tabs_item"], [class*="tab-item"], div, span, li, a');
 		var found = [];
@@ -971,7 +972,7 @@ func rodClickVisibleTab(page *rod.Page, tabText string) bool {
 			}
 		}
 		return {clicked: false, tabs: found};
-	})()`
+	}`
 	res, err := page.Eval(jsClick)
 	if err != nil {
 		fmt.Printf("  ⚠️ rodClick JS 执行异常: %v\n", err)
