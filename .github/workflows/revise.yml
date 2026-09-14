@@ -152,6 +152,7 @@ jobs:
       # ─── 邮件通知 jiuyan 结果 ────────────────────────────
       - name: Send jiuyan email
         if: always()
+        continue-on-error: true
         env:
           STATUS: ${{ steps.jiuyan.outputs.status }}
           MESSAGE: ${{ steps.jiuyan.outputs.message }}
