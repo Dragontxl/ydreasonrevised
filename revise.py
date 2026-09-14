@@ -33,25 +33,31 @@ AGNES_MODEL = 'agnes-3.0-flash'
 API_KEYS = [k for k in [os.environ.get('AGNES_API_KEY'), os.environ.get('AGNES_API_KEY_BACKUP')] if k]
 CDN_BASE = os.environ.get('CDN_BASE', 'https://ashare.ldragon.xyz')
 
-# S3 客户端（boto3）
-s3 = boto3.client('s3', endpoint_url=R2_ENDPOINT,
-    aws_access_key_id=os.environ['R2_ACCESS_KEY_ID'],
-    aws_secret_access_key=os.environ['R2_SECRET_ACCESS_KEY'])
+# S3 客户端（延迟初始化，避免模块加载时卡住）
+s3 = None
+
+def get_s3():
+    global s3
+    if s3 is None:
+        s3 = boto3.client('s3', endpoint_url=R2_ENDPOINT,
+            aws_access_key_id=os.environ['R2_ACCESS_KEY_ID'],
+            aws_secret_access_key=os.environ['R2_SECRET_ACCESS_KEY'])
+    return s3
 
 
 # ─── R2 读写 ─────────────────────────────────────────────
 
 def r2_get(key):
     try:
-        return s3.get_object(Bucket=R2_BUCKET, Key=key)['Body'].read()
-    except s3.exceptions.ClientError as e:
-        if e.response['Error']['Code'] in ('NoSuchKey', '404'):
+        return get_s3().get_object(Bucket=R2_BUCKET, Key=key)['Body'].read()
+    except Exception as e:
+        if hasattr(e, 'response') and e.response.get('Error', {}).get('Code') in ('NoSuchKey', '404'):
             return None
         raise
 
 
 def r2_put(key, data, ct='text/csv; charset=utf-8'):
-    s3.put_object(Bucket=R2_BUCKET, Key=key, Body=data, ContentType=ct)
+    get_s3().put_object(Bucket=R2_BUCKET, Key=key, Body=data, ContentType=ct)
     print(f'  ✅ s3://{R2_BUCKET}/{key} ({len(data)} bytes)')
 
 
@@ -198,12 +204,80 @@ def get_conceptmatch_keywords():
     return {e['keyword'] for e in get_conceptmatch()}
 
 
+# ─── jiuyan cookies 管理 ─────────────────────────────────
+
+JIUYAN_COOKIES_KEY = 'yd_reason/jiuyan_cookies.json'
+
+def load_jiuyan_cookies():
+    """从 R2 读取 jiuyan cookies。返回 dict 或 None。"""
+    data = r2_get(JIUYAN_COOKIES_KEY)
+    if data is None:
+        print('  ⚠️ R2 无 jiuyan_cookies.json')
+        return None
+    try:
+        cookies = json.loads(data.decode('utf-8'))
+        if not cookies:
+            return None
+        return cookies
+    except Exception as e:
+        print(f'  ⚠️ 解析 cookies 失败: {e}')
+        return None
+
+def save_jiuyan_cookies(cookies):
+    """将 cookies 上传到 R2。"""
+    data = json.dumps(cookies, indent=2).encode('utf-8')
+    r2_put(JIUYAN_COOKIES_KEY, data, ct='application/json')
+    print(f'  ✅ cookies 已更新到 R2 ({len(cookies)} 条)')
+
+def check_jiuyan_cookies_valid(cookies):
+    """检查 cookies 是否有效（非过期）。返回 (valid, message)。"""
+    if not cookies:
+        return False, 'cookies 为空'
+    now = time.time()
+    # 检查关键 cookie (SESSION) 是否过期
+    for c in cookies:
+        if c.get('name') == 'SESSION' and c.get('domain', '').startswith('web-api'):
+            expires = c.get('expires', 0)
+            if expires > 0 and expires < now:
+                return False, f'SESSION 已过期 (expires: {expires})'
+            return True, 'SESSION 有效'
+    return False, '未找到 SESSION cookie'
+
+def refresh_jiuyan_cookies_if_needed():
+    """检查 cookies 是否过期，如过期则尝试更新。
+    
+    更新策略：
+    1. 从 R2 读取 cookies
+    2. 检查是否过期
+    3. 如过期，运行 scraper 更新（需要 JIUYAN_COOKIES env 或本地文件）
+    """
+    cookies = load_jiuyan_cookies()
+    valid, msg = check_jiuyan_cookies_valid(cookies)
+    print(f'  🔍 jiuyan cookies 状态: {msg}')
+    
+    if valid:
+        return True
+    
+    print(f'  ⚠️ cookies 需要更新...')
+    return False
+
+
 # ─── jiuyan xlsx 加载（合并去重） ────────────────────────
 
 def load_jiuyan(date):
-    data = r2_get(f'yd_reason/yd_jiuyan/{date}_yd_jiuyan.xlsx')
+    """从 R2 下载 jiuyan xlsx 并解析。
+    
+    工作流会在 revise.py 之前自动采集并上传到 R2。
+    如果 R2 无文件，说明采集失败或未配置 JIUYAN_COOKIES。
+    """
+    key = f'yd_reason/yd_jiuyan/{date}_yd_jiuyan.xlsx'
+    data = r2_get(key)
     if data is None:
-        print('  ⚠️ R2 无 jiuyan xlsx，降级跳过精简')
+        print(f'  ⚠️ R2 无 jiuyan xlsx ({key})，降级跳过精简')
+        print('     提示: 配置 JIUYAN_COOKIES secret 可自动采集')
+        return {}
+    if len(data) < 100:
+        print(f'  ⚠️ jiuyan xlsx 文件过小 ({len(data)} bytes)，可能为空文件')
         return {}
     wb = openpyxl.load_workbook(io.BytesIO(data), read_only=False)
     stocks = {}
