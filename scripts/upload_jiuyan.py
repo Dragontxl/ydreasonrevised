@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""上传 jiuyan xlsx 到 R2 并 purge CDN。
+"""上传 jiuyan xlsx 到 R2 并 purge CDN + 同步 cookies。
 
 用法：
   python upload_jiuyan.py <xlsx路径> [日期YYYY-MM-DD]
+
+  --sync-cookies    仅同步 cookies 到 R2（不上传 xlsx）
 
 日期规则：
   - 显式传参优先
   - 未传参：从 xlsx「公告」等板块 sheet 里的涨停时间推断数据日期（跨午夜修正），
     推断失败退当天
 
-R2 路径：yd_reason/yd_jiuyan/<date>_yd_jiuyan.xlsx
+R2 路径：
+  yd_reason/yd_jiuyan/<date>_yd_jiuyan.xlsx   (xlsx)
+  yd_reason/jiuyan_cookies.json                (cookies)
 """
 import datetime
 import io
@@ -23,12 +27,59 @@ import openpyxl
 import requests
 
 R2_BUCKET = 'ashare'
+COOKIES_KEY = 'yd_reason/jiuyan_cookies.json'
 
 
 def load_secrets(path='scripts/secrets.local.json'):
     raw = open(path, encoding='utf-8').read()
     raw = re.sub(r',(\s*[}\]])', r'\1', raw)
     return json.loads(raw)
+
+
+def sync_cookies(s3):
+    """同步本地 jiuyan_cookies.json 到 R2。"""
+    cookies_path = os.path.join(os.path.dirname(__file__), '..', '..', 'abnormaljiuyan', 'jiuyan_cookies.json')
+    if not os.path.exists(cookies_path):
+        # 尝试其他路径
+        alt_paths = [
+            os.path.expanduser('~/.jiuyan/jiuyan_cookies.json'),
+            'jiuyan_cookies.json',
+        ]
+        for p in alt_paths:
+            if os.path.exists(p):
+                cookies_path = p
+                break
+        else:
+            print('⚠️ 未找到 jiuyan_cookies.json，跳过 cookies 同步')
+            return False
+
+    with open(cookies_path, 'r', encoding='utf-8') as f:
+        cookies = json.load(f)
+
+    if not cookies:
+        print('⚠️ cookies 文件为空')
+        return False
+
+    # 检查是否过期
+    import time
+    now = time.time()
+    expired = []
+    for c in cookies:
+        if c.get('name') == 'SESSION' and 'web-api' in c.get('domain', ''):
+            expires = c.get('expires', 0)
+            if expires > 0 and expires < now:
+                expired.append(c.get('domain'))
+            break
+
+    if expired:
+        print(f'⚠️ cookies 已过期 ({expired})，请重新登录后重试')
+        return False
+
+    # 上传到 R2
+    data = json.dumps(cookies, indent=2).encode('utf-8')
+    s3.put_object(Bucket=R2_BUCKET, Key=COOKIES_KEY, Body=data, ContentType='application/json')
+    print(f'✅ cookies 已同步到 R2 ({len(cookies)} cookies)')
+    return True
 
 
 def infer_date_from_xlsx(xlsx_path):
@@ -54,14 +105,20 @@ def main():
     if len(sys.argv) < 2:
         print(__doc__)
         sys.exit(1)
-    xlsx_path = sys.argv[1]
-    date = sys.argv[2] if len(sys.argv) > 2 else infer_date_from_xlsx(xlsx_path)
 
     secrets = load_secrets()
     s3 = boto3.client('s3',
         endpoint_url=f"https://{secrets['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com",
         aws_access_key_id=secrets['R2_S3_ACCESS_KEY_ID'],
         aws_secret_access_key=secrets['R2_S3_SECRET_ACCESS_KEY'])
+
+    # 仅同步 cookies
+    if sys.argv[1] == '--sync-cookies':
+        ok = sync_cookies(s3)
+        sys.exit(0 if ok else 1)
+
+    xlsx_path = sys.argv[1]
+    date = sys.argv[2] if len(sys.argv) > 2 else infer_date_from_xlsx(xlsx_path)
 
     # 验证 xlsx 可读 + 个股数
     wb = openpyxl.load_workbook(xlsx_path, read_only=False)
@@ -77,6 +134,9 @@ def main():
     s3.put_object(Bucket=R2_BUCKET, Key=key, Body=data,
                   ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     print(f'✅ s3://{R2_BUCKET}/{key}（{count} 只个股，{len(data)} bytes）')
+
+    # 同步 cookies
+    sync_cookies(s3)
 
     # purge CDN
     r = requests.delete(
