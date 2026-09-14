@@ -630,7 +630,7 @@ func safeClickExpandBlocks(page *rod.Page) {
 			var __btn = __expandButtons[__i];
 			if (__btn.textContent && __btn.textContent.indexOf('展开') !== -1) {
 				__btn.scrollIntoView({block: 'center', behavior: 'instant'});
-				__btn.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
+				__btn.click();
 				__clickCount++;
 			}
 		}
@@ -1017,7 +1017,6 @@ const jsClickAllActionsTab = `
 					if (cls.indexOf('tab') !== -1) tabHits.push(el);
 					else otherHits.push(el);
 				} else if (t.indexOf(want) !== -1 && (t.length - want.length) <= 8) {
-					// 兼容「全部异动解析」带数字角标的情况，同时排除拼接了多个标签文本的容器
 					partialHits.push(el);
 				}
 			});
@@ -1026,27 +1025,7 @@ const jsClickAllActionsTab = `
 			if (!target) return { ok: false, reason: 'not-found' };
 
 			target.scrollIntoView({ block: 'center' });
-			var r = target.getBoundingClientRect();
-			var x = r.left + r.width / 2;
-			var y = r.top + r.height / 2;
-			function fire(Type, type) {
-				try {
-					target.dispatchEvent(new Type(type, {
-						bubbles: true, cancelable: true, view: window,
-						clientX: x, clientY: y, pointerId: 1, pointerType: 'mouse'
-					}));
-				} catch (e) {}
-			}
-			fire(PointerEvent, 'pointerover');
-			fire(PointerEvent, 'pointermove');
-			fire(MouseEvent, 'mouseover');
-			fire(MouseEvent, 'mousemove');
-			fire(PointerEvent, 'pointerdown');
-			fire(MouseEvent, 'mousedown');
-			fire(PointerEvent, 'pointerup');
-			fire(MouseEvent, 'mouseup');
-			fire(MouseEvent, 'click');
-
+			target.click();
 			return { ok: true, className: (target.className || '').toString() };
 		} catch (e) {
 			return { ok: false, reason: String(e) };
