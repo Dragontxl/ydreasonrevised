@@ -90,7 +90,8 @@ def purge_cdn(urls):
 
 def send_email(subject, body):
     host = os.environ.get('ALERT_SMTP_HOST')
-    port = int(os.environ.get('ALERT_SMTP_PORT', 465))
+    port_str = os.environ.get('ALERT_SMTP_PORT', '465').strip()
+    port = int(port_str) if port_str else 465
     user = os.environ.get('ALERT_SMTP_USER')
     password = os.environ.get('ALERT_SMTP_PASS')
     to = os.environ.get('ALERT_TO')
