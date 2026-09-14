@@ -6,6 +6,11 @@ on:
       note:
         description: 'cron-job.org 15:30 触发（周一至五）'
         required: false
+      force_jiuyan:
+        description: '强制重新采集 jiuyan'
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   revise:
@@ -20,7 +25,7 @@ jobs:
       
       - run: pip install -r requirements.txt
       
-      # ─── jiuyan 自动采集（可选，失败不阻断盘后精修） ──────
+      # ─── jiuyan 自动采集 ──────────────────────────────────
       - uses: actions/setup-go@v5
         with:
           go-version: '1.21'
@@ -30,19 +35,25 @@ jobs:
           chrome-version: 'stable'
       
       - name: Download jiuyan xlsx
-        continue-on-error: true
+        id: jiuyan
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_S3_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_S3_SECRET_ACCESS_KEY }}
-          JIUYAN_TOKEN: ${{ secrets.JIUYAN_TOKEN }}
         run: |
           echo "=== jiuyan 自动采集 ==="
           export DATE=$(TZ='Asia/Shanghai' date +%Y-%m-%d)
+          echo "date=$DATE" >> $GITHUB_OUTPUT
           
           # 1. 检查 R2 是否已有今日 xlsx
-          echo "[1/3] 检查 R2 是否已有 jiuyan xlsx..."
-          NEED_SCRAPER=$(python3 -c "
+          echo "[1/2] 检查 R2 是否已有 jiuyan xlsx..."
+          
+          # 强制采集模式
+          if [ "${{ inputs.force_jiuyan }}" = "true" ]; then
+            echo "  强制采集模式，跳过检查"
+            NEED_SCRAPER="yes"
+          else
+            NEED_SCRAPER=$(python3 -c "
           import boto3, os, sys
           s3 = boto3.client('s3',
               endpoint_url=f'https://{os.environ[\"R2_ACCOUNT_ID\"]}.r2.cloudflarestorage.com',
@@ -55,56 +66,18 @@ jobs:
           except:
               print('yes')
           ")
+          fi
           
           if [ "$NEED_SCRAPER" = "no" ]; then
             echo "  R2 已有 jiuyan xlsx，跳过采集"
+            echo "status=skipped" >> $GITHUB_OUTPUT
+            echo "message=R2 已有今日 jiuyan xlsx" >> $GITHUB_OUTPUT
             exit 0
           fi
           
-          # 2. 从 R2 读取 cookies
-          echo "[2/3] 从 R2 读取 jiuyan cookies..."
-          mkdir -p /tmp/jiuyan
-          python3 -c "
-          import boto3, os, sys, json, time
-          s3 = boto3.client('s3',
-              endpoint_url=f'https://{os.environ[\"R2_ACCOUNT_ID\"]}.r2.cloudflarestorage.com',
-              aws_access_key_id=os.environ['R2_ACCESS_KEY_ID'],
-              aws_secret_access_key=os.environ['R2_SECRET_ACCESS_KEY'])
-          try:
-              resp = s3.get_object(Bucket='ashare', Key='yd_reason/jiuyan_cookies.json')
-              data = resp['Body'].read()
-              cookies = json.loads(data)
-              now = time.time()
-              valid = False
-              for c in cookies:
-                  if c.get('name') == 'SESSION' and 'web-api' in c.get('domain', ''):
-                      expires = c.get('expires', 0)
-                      if expires > 0 and expires > now:
-                          valid = True
-                      break
-              if not valid:
-                  print('EXPIRED')
-                  sys.exit(1)
-              with open('/tmp/jiuyan/jiuyan_cookies.json', 'w') as f:
-                  f.write(data.decode('utf-8'))
-              print('OK')
-          except Exception as e:
-              print(f'ERROR: {e}')
-              sys.exit(1)
-          "
-          
-          if [ $? -ne 0 ]; then
-            echo "  cookies 无效或不存在，跳过自动采集"
-            echo "  提示: 本地运行 jiuyan-scraper.exe 会自动同步 cookies 到 R2"
-            exit 0
-          fi
-          
-          # 3. 运行 scraper（会自动上传 cookies 到 R2）
-          echo "[3/3] 克隆并运行 jiuyan scraper..."
-          git clone --depth 1 https://${JIUYAN_TOKEN}@github.com/Dragontxl/abnormaljiuyan.git /tmp/abnormaljiuyan
-          cp /tmp/jiuyan/jiuyan_cookies.json /tmp/abnormaljiuyan/jiuyan_cookies.json
-          
-          cd /tmp/abnormaljiuyan
+          # 2. 运行 scraper
+          echo "[2/2] 运行 jiuyan scraper..."
+          cd scraper
           JIUYAN_HEADLESS=1 JIUYAN_OUTPUT_PATH=/tmp/jiuyan_${DATE}.xlsx \
             R2_ACCOUNT_ID=${R2_ACCOUNT_ID} \
             R2_S3_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID} \
@@ -126,10 +99,58 @@ jobs:
                   ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
           print(f'  {key}')
           "
+            echo "status=success" >> $GITHUB_OUTPUT
+            echo "message=jiuyan 采集成功" >> $GITHUB_OUTPUT
             echo "  采集完成"
           else
-            echo "  scraper 未生成 xlsx，跳过"
+            echo "status=failed" >> $GITHUB_OUTPUT
+            echo "message=jiuyan scraper 未生成 xlsx" >> $GITHUB_OUTPUT
+            echo "  scraper 未生成 xlsx"
           fi
+      
+      # ─── 邮件通知 jiuyan 结果 ────────────────────────────
+      - name: Send jiuyan email
+        if: always()
+        env:
+          STATUS: ${{ steps.jiuyan.outputs.status }}
+          MESSAGE: ${{ steps.jiuyan.outputs.message }}
+          DATE: ${{ steps.jiuyan.outputs.date }}
+          SMTP_HOST: ${{ secrets.ALERT_SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.ALERT_SMTP_PORT }}
+          SMTP_USER: ${{ secrets.ALERT_SMTP_USER }}
+          SMTP_PASS: ${{ secrets.ALERT_SMTP_PASS }}
+          ALERT_TO: ${{ secrets.ALERT_TO }}
+        run: |
+          if [ -z "$STATUS" ]; then
+            echo "无 jiuyan 结果，跳过邮件"
+            exit 0
+          fi
+          
+          if [ "$STATUS" = "success" ]; then
+            SUBJECT="[jiuyan] $DATE 采集成功"
+            BODY="日期: $DATE\n状态: 成功\n\n文件已上传到 R2: yd_reason/yd_jiuyan/${DATE}_yd_jiuyan.xlsx"
+          elif [ "$STATUS" = "skipped" ]; then
+            SUBJECT="[jiuyan] $DATE 跳过"
+            BODY="日期: $DATE\n状态: 跳过\n\n$MESSAGE"
+          else
+            SUBJECT="[jiuyan] $DATE 采集失败"
+            BODY="日期: $DATE\n状态: 失败\n\n$MESSAGE\n\n请检查 GitHub Actions 日志"
+          fi
+          
+          python3 -c "
+          import smtplib, os
+          from email.mime.text import MIMEText
+          
+          msg = MIMEText('''$BODY''', 'plain', 'utf-8')
+          msg['Subject'] = '''$SUBJECT'''
+          msg['From'] = os.environ['SMTP_USER']
+          msg['To'] = os.environ['ALERT_TO']
+          
+          with smtplib.SMTP_SSL(os.environ['SMTP_HOST'], int(os.environ['SMTP_PORT'])) as server:
+              server.login(os.environ['SMTP_USER'], os.environ['SMTP_PASS'])
+              server.send_message(msg)
+          print(f'  邮件已发送: $SUBJECT')
+          "
       
       # ─── 运行盘后精修 ────────────────────────────────────
       - name: Run revise
@@ -147,4 +168,9 @@ jobs:
           ALERT_SMTP_USER: ${{ secrets.ALERT_SMTP_USER }}
           ALERT_SMTP_PASS: ${{ secrets.ALERT_SMTP_PASS }}
           ALERT_TO: ${{ secrets.ALERT_TO }}
-        run: python revise.py
+        run: |
+          ARGS=""
+          if [ "${{ inputs.force_jiuyan }}" = "true" ]; then
+            ARGS="--force"
+          fi
+          python revise.py $ARGS

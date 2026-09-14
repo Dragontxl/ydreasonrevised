@@ -90,7 +90,8 @@ def purge_cdn(urls):
 
 def send_email(subject, body):
     host = os.environ.get('ALERT_SMTP_HOST')
-    port = int(os.environ.get('ALERT_SMTP_PORT', 465))
+    port_str = os.environ.get('ALERT_SMTP_PORT', '465').strip()
+    port = int(port_str) if port_str else 465
     user = os.environ.get('ALERT_SMTP_USER')
     password = os.environ.get('ALERT_SMTP_PASS')
     to = os.environ.get('ALERT_TO')
@@ -705,25 +706,31 @@ def is_trading_day():
 # ─── 主流程 ──────────────────────────────────────────────
 
 def main():
-    print(f'[盘后精修 v2] 日期: {DATE}')
+    force = '--force' in sys.argv
+    print(f'[盘后精修 v2] 日期: {DATE}' + (' (强制模式)' if force else ''))
     start_time = time.time()
 
     # 交易日判断
-    try:
-        trading = is_trading_day()
-        if not trading:
-            print('非交易日，正常退出')
-            return
-    except Exception as e:
-        print(f'交易日判定失败: {e}')
-        sys.exit(1)
+    if not force:
+        try:
+            trading = is_trading_day()
+            if not trading:
+                print('非交易日，正常退出')
+                return
+        except Exception as e:
+            print(f'交易日判定失败: {e}')
+            sys.exit(1)
 
     try:
         panzh_key = f'yd_reason/yd_reason_today/{DATE}_yd_reason_today_panzh.csv'
         panzh_data = r2_get(panzh_key)
         if panzh_data is None:
-            print('⚠️ 无 panzh 文件，非交易日或采集未运行，跳过')
-            return
+            if force:
+                print('⚠️ 无 panzh 文件（强制模式，继续执行）')
+                panzh_data = b'股票代码,股票名称,概念,涨停原因,连板\n'
+            else:
+                print('⚠️ 无 panzh 文件，非交易日或采集未运行，跳过')
+                return
 
         print('① 下载 jiuyan xlsx...')
         jiuyan = load_jiuyan(DATE)
