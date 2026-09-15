@@ -1,0 +1,79 @@
+# Gitee Go Pipeline - jiuyan 采集
+# 触发方式: 手动触发 或 定时触发 (cron)
+# 注意: Gitee Go 需要在仓库设置中配置 secrets
+
+name: gitee-jiuyan
+
+on:
+  # 手动触发
+  workflow_dispatch:
+    inputs:
+      note:
+        description: '备注'
+        required: false
+
+  # 定时触发 (可选，北京时间 15:30)
+  # schedule:
+  #   - cron: '30 7 * * 1-5'  # UTC 07:30 = 北京时间 15:30
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.21'
+      
+      - uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: 'stable'
+      
+      - name: Run jiuyan scraper
+        working-directory: gitee-jiuyan
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_S3_ACCESS_KEY_ID: ${{ secrets.R2_S3_ACCESS_KEY_ID }}
+          R2_S3_SECRET_ACCESS_KEY: ${{ secrets.R2_S3_SECRET_ACCESS_KEY }}
+          JIUYAN_HEADLESS: '1'
+          JIUYAN_OUTPUT_PATH: '/tmp/jiuyan.xlsx'
+        run: |
+          echo "=== jiuyan 采集 ==="
+          go run main.go
+          
+          if [ -f "/tmp/jiuyan.xlsx" ]; then
+            echo "✅ 采集成功"
+            ls -la /tmp/jiuyan.xlsx
+          else
+            echo "❌ 采集失败"
+            exit 1
+          fi
+      
+      - name: Upload xlsx to R2
+        if: success()
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_S3_ACCESS_KEY_ID: ${{ secrets.R2_S3_ACCESS_KEY_ID }}
+          R2_S3_SECRET_ACCESS_KEY: ${{ secrets.R2_S3_SECRET_ACCESS_KEY }}
+        run: |
+          echo "=== 上传到 R2 ==="
+          python3 -c "
+          import boto3, os, datetime
+          
+          s3 = boto3.client('s3',
+              endpoint_url=f'https://{os.environ[\"R2_ACCOUNT_ID\"]}.r2.cloudflarestorage.com',
+              aws_access_key_id=os.environ['R2_S3_ACCESS_KEY_ID'],
+              aws_secret_access_key=os.environ['R2_S3_SECRET_ACCESS_KEY'])
+          
+          now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
+          date = now.strftime('%Y-%m-%d')
+          key = f'yd_reason/yd_jiuyan/{date}_yd_jiuyan.xlsx'
+          
+          with open('/tmp/jiuyan.xlsx', 'rb') as f:
+              s3.put_object(Bucket='ashare', Key=key, Body=f.read(),
+                  ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+          
+          print(f'✅ 已上传: {key}')
+          "
