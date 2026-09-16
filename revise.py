@@ -727,7 +727,7 @@ def main():
         if panzh_data is None:
             if force:
                 print('⚠️ 无 panzh 文件（强制模式，继续执行）')
-                panzh_data = b'股票代码,股票名称,概念,涨停原因,连板\n'
+                panzh_data = '股票代码,股票名称,概念,涨停原因,连板\n'.encode('utf-8')
             else:
                 print('⚠️ 无 panzh 文件，非交易日或采集未运行，跳过')
                 return
