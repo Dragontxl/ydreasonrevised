@@ -349,6 +349,9 @@ def load_jiuyan(date):
             stocks[code]['items'].append({'board': sheet_name, 'title': title, 'content': content})
     wb.close()
     print(f'   jiuyan 共 {len(stocks)} 只个股', flush=True)
+    # 调试：显示前5只股票代码格式
+    sample_codes = list(stocks.keys())[:5]
+    print(f'   jiuyan 代码示例: {sample_codes}', flush=True)
     return stocks
 
 
@@ -374,6 +377,17 @@ def build_revised(panzh_data, jiuyan_stocks):
     jy_has_content = 0
     total = sum(1 for _ in csv.reader(io.StringIO(panzh_data.decode('utf-8-sig')))) - 1
     print(f'   共 {total} 只股票待处理', flush=True)
+    # 调试：显示前5只股票代码格式
+    sample_codes = []
+    for idx2, row2 in enumerate(csv.reader(io.StringIO(panzh_data.decode('utf-8-sig')))):
+        if idx2 == 0:
+            continue
+        if idx2 > 5:
+            break
+        if len(row2) >= 1:
+            c = row2[0].strip().split('.')[0].zfill(6)
+            sample_codes.append(c)
+    print(f'   panzh 代码示例: {sample_codes}', flush=True)
     for idx, row in enumerate(reader, 1):
         if len(row) < 4:
             continue
