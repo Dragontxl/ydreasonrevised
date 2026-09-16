@@ -329,12 +329,16 @@ def build_revised(panzh_data, jiuyan_stocks):
     next(reader)
     revised = []
     llm_count = 0
-    for row in reader:
+    total = sum(1 for _ in csv.reader(io.StringIO(panzh_data.decode('utf-8-sig')))) - 1
+    print(f'   共 {total} 只股票待处理', flush=True)
+    for idx, row in enumerate(reader, 1):
         if len(row) < 4:
             continue
         code, name, concept, reason = row[0].strip(), row[1].strip(), row[2].strip(), row[3].strip()
         boards = row[4].strip() if len(row) > 4 else ''
         code_key = code.split('.')[0].zfill(6)
+        if idx % 20 == 0:
+            print(f'   进度: {idx}/{total}', flush=True)
         jy = jiuyan_stocks.get(code_key)
         if not jy or not jy.get('items'):
             revised.append({'code': code, 'name': name, 'concept': concept, 'reason': reason, 'boards': boards})
@@ -356,7 +360,7 @@ def build_revised(panzh_data, jiuyan_stocks):
             llm_count += 1
         revised.append({'code': code, 'name': name, 'concept': concept,
                         'reason': condensed or reason, 'boards': boards})
-    print(f'   LLM 精简 {llm_count} 只 / 共 {len(revised)} 只')
+    print(f'   LLM 精简 {llm_count} 只 / 共 {len(revised)} 只', flush=True)
     return revised
 
 
@@ -619,9 +623,13 @@ def extract_and_set_keywords(master, row_idx, stock, date, concept_strength, fir
 def compare_and_update(master, revised_stocks, date, concept_strength, first_limit_times, jiuyan_stocks):
     llm_compare_count = 0
     llm_keyword_count = 0
+    total = len(revised_stocks)
+    print(f'   共 {total} 只股票待比较', flush=True)
 
-    for stock in revised_stocks:
+    for idx, stock in enumerate(revised_stocks, 1):
         code_key = stock['code'].split('.')[0].zfill(6)
+        if idx % 20 == 0:
+            print(f'   进度: {idx}/{total}', flush=True)
         master_row_idx = master.by_code.get(code_key) or master.by_name.get(stock['name'])
 
         if master_row_idx is None:
@@ -644,7 +652,7 @@ def compare_and_update(master, revised_stocks, date, concept_strength, first_lim
             if v_col and is_valid_concept(v_col):
                 stock['concept'] = v_col
 
-    print(f'   LLM 比较 {llm_compare_count} 只，关键词提取 {llm_keyword_count} 只')
+    print(f'   LLM 比较 {llm_compare_count} 只，关键词提取 {llm_keyword_count} 只', flush=True)
 
 
 # ─── pub.csv 生成 ────────────────────────────────────────
@@ -707,7 +715,7 @@ def is_trading_day():
 
 def main():
     force = '--force' in sys.argv
-    print(f'[盘后精修 v2] 日期: {DATE}' + (' (强制模式)' if force else ''))
+    print(f'[盘后精修 v2] 日期: {DATE}' + (' (强制模式)' if force else ''), flush=True)
     start_time = time.time()
 
     # 交易日判断
@@ -715,10 +723,10 @@ def main():
         try:
             trading = is_trading_day()
             if not trading:
-                print('非交易日，正常退出')
+                print('非交易日，正常退出', flush=True)
                 return
         except Exception as e:
-            print(f'交易日判定失败: {e}')
+            print(f'交易日判定失败: {e}', flush=True)
             sys.exit(1)
 
     try:
@@ -726,41 +734,41 @@ def main():
         panzh_data = r2_get(panzh_key)
         if panzh_data is None:
             if force:
-                print('⚠️ 无 panzh 文件（强制模式，继续执行）')
+                print('⚠️ 无 panzh 文件（强制模式，继续执行）', flush=True)
                 panzh_data = '股票代码,股票名称,概念,涨停原因,连板\n'.encode('utf-8')
             else:
-                print('⚠️ 无 panzh 文件，非交易日或采集未运行，跳过')
+                print('⚠️ 无 panzh 文件，非交易日或采集未运行，跳过', flush=True)
                 return
 
-        print('① 下载 jiuyan xlsx...')
+        print('① 下载 jiuyan xlsx...', flush=True)
         jiuyan = load_jiuyan(DATE)
-        print(f'   {len(jiuyan)} 只个股')
+        print(f'   {len(jiuyan)} 只个股', flush=True)
 
-        print('② panzh → revised（jiuyan LLM 精简）...')
+        print('② panzh → revised（jiuyan LLM 精简）...', flush=True)
         revised = build_revised(panzh_data, jiuyan)
-        print(f'   {len(revised)} 只')
+        print(f'   {len(revised)} 只', flush=True)
 
-        print('③ 加载 master yd_reason.csv...')
+        print('③ 加载 master yd_reason.csv...', flush=True)
         master_data = r2_get('yd_reason/yd_reason.csv') or b''
         master = MasterState(master_data)
 
         concept_strength = compute_concept_strength(revised)
         first_limit_times = extract_first_limit_times(panzh_data)
 
-        print('④ 比较 revised vs master + 提取关键词...')
+        print('④ 比较 revised vs master + 提取关键词...', flush=True)
         compare_and_update(master, revised, DATE, concept_strength, first_limit_times, jiuyan)
 
-        print('⑤ 生成 pub.csv...')
+        print('⑤ 生成 pub.csv...', flush=True)
         pub_csv = generate_pub_csv(master)
 
-        print('⑥ 上传 R2...')
+        print('⑥ 上传 R2...', flush=True)
         r2_put(f'yd_reason/revised/{DATE}_yd_reason_today_revised.csv',
                serialize_revised(revised))
         r2_put('yd_reason/yd_reason.csv', master.serialize())
         r2_put(f'yd_reason/{DATE}_yd_reason.csv', master.serialize())
         r2_put(f'yd_reason/{DATE}_yd_reason_pub.csv', pub_csv)
 
-        print('⑦ Purge CDN...')
+        print('⑦ Purge CDN...', flush=True)
         purge_cdn([
             f'{CDN_BASE}/yd_reason/yd_reason.csv',
             f'{CDN_BASE}/boards/boards.txt',
@@ -772,11 +780,11 @@ def main():
         summary = f'日期: {DATE}\n涨停股数: {len(revised)}\njiuyan: {len(jiuyan)} 只\n耗时: {elapsed:.0f}秒\n状态: 成功'
         send_email(f'[盘后精修] {DATE} 完成', summary)
 
-        print(f'[盘后精修 v2] 完成 ✅ ({elapsed:.0f}s)')
+        print(f'[盘后精修 v2] 完成 ✅ ({elapsed:.0f}s)', flush=True)
 
     except Exception as e:
         elapsed = time.time() - start_time
-        print(f'[盘后精修] 失败: {e}')
+        print(f'[盘后精修] 失败: {e}', flush=True)
         send_email(f'[盘后精修] {DATE} 失败', f'错误: {e}\n耗时: {elapsed:.0f}秒\n\n完整日志请查看运行记录。')
         raise
 
