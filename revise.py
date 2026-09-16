@@ -321,12 +321,14 @@ def load_jiuyan(date):
         return {}
     wb = openpyxl.load_workbook(io.BytesIO(data), read_only=False)
     stocks = {}
+    print(f'   jiuyan xlsx 子表: {wb.sheetnames}', flush=True)
     for sheet_name in wb.sheetnames:
         if sheet_name in ('板块汇总', '所有个股汇总'):
             continue
         rows = list(wb[sheet_name].iter_rows(values_only=True))
         if len(rows) < 2:
             continue
+        print(f'   [{sheet_name}] {len(rows)-1} 行, 列数: {len(rows[0]) if rows else 0}', flush=True)
         for row in rows[1:]:
             if len(row) < 9:
                 continue
@@ -346,6 +348,7 @@ def load_jiuyan(date):
                 stocks[code] = {'name': name, 'boards': boards_str, 'items': []}
             stocks[code]['items'].append({'board': sheet_name, 'title': title, 'content': content})
     wb.close()
+    print(f'   jiuyan 共 {len(stocks)} 只个股', flush=True)
     return stocks
 
 
@@ -366,6 +369,9 @@ def build_revised(panzh_data, jiuyan_stocks):
     next(reader)
     revised = []
     llm_count = 0
+    jy_found = 0
+    jy_empty = 0
+    jy_has_content = 0
     total = sum(1 for _ in csv.reader(io.StringIO(panzh_data.decode('utf-8-sig')))) - 1
     print(f'   共 {total} 只股票待处理', flush=True)
     for idx, row in enumerate(reader, 1):
@@ -380,6 +386,7 @@ def build_revised(panzh_data, jiuyan_stocks):
         if not jy or not jy.get('items'):
             revised.append({'code': code, 'name': name, 'concept': concept, 'reason': reason, 'boards': boards})
             continue
+        jy_found += 1
         all_contents = []
         seen = set()
         for item in jy['items']:
@@ -390,14 +397,17 @@ def build_revised(panzh_data, jiuyan_stocks):
                     all_contents.append(t)
         combined = '\n'.join(all_contents)
         if not combined.strip():
+            jy_empty += 1
             revised.append({'code': code, 'name': name, 'concept': concept, 'reason': reason, 'boards': boards})
             continue
+        jy_has_content += 1
         condensed = llm_condense(name, code_key, combined)
         if condensed:
             llm_count += 1
         revised.append({'code': code, 'name': name, 'concept': concept,
                         'reason': condensed or reason, 'boards': boards})
     print(f'   LLM 精简 {llm_count} 只 / 共 {len(revised)} 只', flush=True)
+    print(f'   jiuyan 匹配: {jy_found} 只, 内容为空: {jy_empty} 只, 有内容: {jy_has_content} 只', flush=True)
     return revised
 
 
