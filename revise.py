@@ -119,35 +119,47 @@ def send_email(subject, body):
 _last_llm_ts = 0.0
 _LLM_MIN_INTERVAL = 1.2
 _429_sleep = 5
+_key_idx = 0  # 轮询指针
 
 def call_llm(prompt, max_retries=2, timeout=30):
-    global _last_llm_ts
-    for key in API_KEYS:
-        for attempt in range(max_retries):
-            wait = _last_llm_ts + _LLM_MIN_INTERVAL - time.time()
-            if wait > 0:
-                time.sleep(wait)
-            _last_llm_ts = time.time()
-            try:
-                r = requests.post(AGNES_URL,
-                    headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'},
-                    json={'model': AGNES_MODEL, 'messages': [{'role': 'user', 'content': prompt}],
-                          'max_tokens': 300, 'temperature': 0.3},
-                    timeout=timeout)
-                if r.status_code == 200:
-                    return r.json()['choices'][0]['message']['content'].strip()
-                if r.status_code == 429:
-                    backoff = _429_sleep * (attempt + 1)
-                    print(f'    ⚠️ 429 限流，退避 {backoff}s 后重试')
-                    time.sleep(backoff)
-                    continue
-                if r.status_code == 401:
-                    print(f'    ⚠️ key 失效，切换下一个')
-                    break
-                print(f'    ⚠️ HTTP {r.status_code}: {r.text[:150]}')
-            except Exception as e:
-                print(f'    ⚠️ LLM 重试 ({attempt+1}): {e}')
-                time.sleep(2)
+    global _last_llm_ts, _key_idx
+    if not API_KEYS:
+        return None
+    errors = []
+    for attempt in range(max_retries * len(API_KEYS)):
+        key = API_KEYS[_key_idx % len(API_KEYS)]
+        _key_idx += 1
+        wait = _last_llm_ts + _LLM_MIN_INTERVAL - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        _last_llm_ts = time.time()
+        try:
+            r = requests.post(AGNES_URL,
+                headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'},
+                json={'model': AGNES_MODEL, 'messages': [{'role': 'user', 'content': prompt}],
+                      'max_tokens': 300, 'temperature': 0.3},
+                timeout=timeout)
+            if r.status_code == 200:
+                return r.json()['choices'][0]['message']['content'].strip()
+            if r.status_code == 429:
+                backoff = _429_sleep * (attempt + 1)
+                print(f'    ⚠️ 429 限流，退避 {backoff}s 后重试', flush=True)
+                time.sleep(backoff)
+                continue
+            if r.status_code == 401:
+                print(f'    ⚠️ key 失效，切换下一个', flush=True)
+                continue
+            print(f'    ⚠️ HTTP {r.status_code}: {r.text[:150]}', flush=True)
+            errors.append(f'HTTP {r.status_code}')
+        except requests.exceptions.Timeout:
+            print(f'    ⚠️ 超时，切换 key 重试', flush=True)
+            errors.append('timeout')
+            continue
+        except Exception as e:
+            print(f'    ⚠️ LLM 重试 ({attempt+1}): {e}', flush=True)
+            errors.append(str(e))
+            time.sleep(2)
+    print(f'    ❌ LLM 全部失败: {errors[:3]}', flush=True)
     return None
 
 
