@@ -30,7 +30,13 @@ R2_BUCKET = 'ashare'
 R2_ENDPOINT = f'https://{os.environ["R2_ACCOUNT_ID"]}.r2.cloudflarestorage.com'
 AGNES_URL = 'https://api.agnes-ai.cn/v1/chat/completions'
 AGNES_MODEL = 'agnes-3.0-flash'
-API_KEYS = [k for k in [os.environ.get('AGNES_API_KEY'), os.environ.get('AGNES_API_KEY_BACKUP')] if k]
+API_KEYS = [k for k in [
+    os.environ.get('AGNES_API_KEY'),
+    os.environ.get('AGNES_API_KEY_BACKUP'),
+    os.environ.get('AGNES_API_KEY_3'),
+    os.environ.get('AGNES_API_KEY_4'),
+    os.environ.get('AGNES_API_KEY_5'),
+] if k]
 CDN_BASE = os.environ.get('CDN_BASE', 'https://ashare.ldragon.xyz')
 
 # S3 客户端（延迟初始化，避免模块加载时卡住）
@@ -117,16 +123,14 @@ def send_email(subject, body):
 # ─── LLM 客户端（双 key 轮询 + 节流退避） ────────────────
 
 _last_llm_ts = 0.0
-_LLM_MIN_INTERVAL = 1.2
-_429_sleep = 5
-_key_idx = 0  # 轮询指针
+_LLM_MIN_INTERVAL = 0.3
+_key_idx = 0
 
-def call_llm(prompt, max_retries=2, timeout=30):
+def call_llm(prompt, timeout=20):
     global _last_llm_ts, _key_idx
     if not API_KEYS:
         return None
-    errors = []
-    for attempt in range(max_retries * len(API_KEYS)):
+    for i in range(len(API_KEYS)):
         key = API_KEYS[_key_idx % len(API_KEYS)]
         _key_idx += 1
         wait = _last_llm_ts + _LLM_MIN_INTERVAL - time.time()
@@ -142,24 +146,14 @@ def call_llm(prompt, max_retries=2, timeout=30):
             if r.status_code == 200:
                 return r.json()['choices'][0]['message']['content'].strip()
             if r.status_code == 429:
-                backoff = _429_sleep * (attempt + 1)
-                print(f'    ⚠️ 429 限流，退避 {backoff}s 后重试', flush=True)
-                time.sleep(backoff)
+                time.sleep(3)
                 continue
             if r.status_code == 401:
-                print(f'    ⚠️ key 失效，切换下一个', flush=True)
                 continue
-            print(f'    ⚠️ HTTP {r.status_code}: {r.text[:150]}', flush=True)
-            errors.append(f'HTTP {r.status_code}')
         except requests.exceptions.Timeout:
-            print(f'    ⚠️ 超时，切换 key 重试', flush=True)
-            errors.append('timeout')
             continue
-        except Exception as e:
-            print(f'    ⚠️ LLM 重试 ({attempt+1}): {e}', flush=True)
-            errors.append(str(e))
-            time.sleep(2)
-    print(f'    ❌ LLM 全部失败: {errors[:3]}', flush=True)
+        except Exception:
+            continue
     return None
 
 
@@ -358,12 +352,7 @@ def load_jiuyan(date):
 # ─── LLM 精简 ────────────────────────────────────────────
 
 def llm_condense(name, code, content):
-    prompt = f"""将以下股票异动解析精简为涨停原因摘要（60-100字）。
-股票：{name}（{code}）
----
-{content}
----
-要求：保留核心催化剂/逻辑链，去除冗余。直接输出文本。"""
+    prompt = f"精简为涨停原因摘要(60-100字)，保留核心逻辑。股票:{name}({code})\n{content}\n摘要:"
     return call_llm(prompt)
 
 
@@ -482,17 +471,7 @@ def llm_compare_reasons(master_reason, revised_reason, stock_name, code):
     if master_reason == revised_reason:
         return False
 
-    prompt = f"""比较以下两段涨停原因，判断它们的内容和原因排序是否基本一致。
-
-股票：{stock_name}（{code}）
-版本A（master）：{master_reason}
-版本B（revised）：{revised_reason}
-
-判断规则：
-- 如果两者的原因内容和排序基本一致 → 输出 "SAME"
-- 如果两者有明显区别（内容不同，或原因排序不同，如前者第一个原因是机器人、第二个原因是大消费，后者第一个原因是大消费、第二个原因是机器人）→ 输出 "DIFFERENT"
-
-只输出 SAME 或 DIFFERENT，不要其他内容。"""
+    prompt = f"比较两段涨停原因是否内容和排序基本一致。A:{master_reason}\nB:{revised_reason}\n一致输出SAME，不同输出DIFFERENT"
 
     result = call_llm(prompt)
     if result:
@@ -581,41 +560,27 @@ def is_valid_concept(kw):
 
 
 def build_enhanced_keyword_prompt(reason, date, is_shouban_flag, concept_strength, first_limit_time, conceptmatch_lines, new_concept_note=''):
-    strength_text = '\n'.join(f'  {k}: {v}只涨停' for k, v in list(concept_strength.items())[:10])
+    strength_text = ','.join(f'{k}:{v}' for k, v in list(concept_strength.items())[:8])
 
     shouban_note = ''
     if is_shouban_flag:
-        shouban_note = f"""
-该股票是首板（{date}首次涨停，时间 {first_limit_time}）。
-如果首条关键词为"公告"：
-  - 验证公告日期是否为{date}。若非今日公告，从公告内容中提取意义关键词（如"芯片""算力"）而非用"公告"。
-  - 若公告确为{date}发布，使用"公告"作为首条关键词。
-如果公告不在首条原因中，该条原因提取概念关键词要根据意思优先匹配conceptmatch中的概念。"""
+        shouban_note = f'\n首板({date} {first_limit_time})。首条为"公告"需验证日期是否{date}，非今日则提取意义关键词。'
 
-    return f"""从涨停原因中提取概念关键词。每条原因提取1个关键词，按优先级排序。
+    return f"""提取概念关键词，每条1个，JSON数组输出。
 
-涨停原因：{reason}
-当前日期：{date}
-首次涨停时间：{first_limit_time}
+原因：{reason}
+日期：{date} {first_limit_time}
 
-概念匹配表（概念关键词:核心意思）：
+概念表：
 {conceptmatch_lines}
 
-当日概念涨停强度（Top 10）：
-{strength_text}
-{new_concept_note}
+强度：{strength_text}{new_concept_note}
 
 规则：
-1. 原因以"、"，"，"，"。"，"；"分隔为多条，每条提取1个关键词
-2. 概念匹配表中，当检测到相关核心意思表述时要优先归类到相应的概念关键词
-   - 核心意思是指语句真正要描述的概念
-   - 例如"用于光通信的PCB"或"该公司的PCB产品用于光通信"，核心意思都是PCB，应归属"PCB"
-   - 有核心意思的不是枚举所有核心意思，只是检测到已枚举的需要优先归类
-   - 核心意思为空时，由大模型判断表述语句属于哪个概念关键词
-3. 相同关键词合并
-4. 首条含"公告"→关键词取"公告"（但首板需验证公告日期，见上方说明）
-5. 如果提取的不同概念关键词有相同前缀（如"人工智能AIGC"和"人工智能AI安全"），合并为"人工智能AIGC、AI安全"
-6. 输出 JSON 数组，如 ["公告","芯片","算力"]"""
+1. 按"、，。；"分隔，每条提取1个关键词
+2. 优先匹配概念表中的关键词（核心意思匹配）
+3. 相同关键词合并，相同前缀合并（如"人工智能A"+"人工智能B"→"人工智能A、B"）
+4. 输出JSON数组，如["公告","芯片","算力"]"""
 
 
 def extract_keywords_enhanced(reason, date, is_shouban_flag, concept_strength, first_limit_time, jiuyan_stocks):
