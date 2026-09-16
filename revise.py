@@ -218,6 +218,31 @@ def get_conceptmatch_keywords():
     return {e['keyword'] for e in get_conceptmatch()}
 
 
+def filter_conceptmatch_by_reason(reason, entries, max_entries=30):
+    """根据涨停原因筛选相关的 conceptmatch 条目，减小 prompt 体积"""
+    reason_lower = reason.lower()
+    scored = []
+    for e in entries:
+        score = 0
+        kw = e['keyword'].lower()
+        if kw in reason_lower or reason_lower in kw:
+            score += 10
+        for m in e['meanings']:
+            ml = m.lower()
+            if ml in reason_lower or reason_lower in ml:
+                score += 5
+            # 部分匹配
+            for word in ml.split():
+                if len(word) >= 2 and word in reason_lower:
+                    score += 1
+        if score > 0:
+            scored.append((score, e))
+    scored.sort(key=lambda x: -x[0])
+    if not scored:
+        return entries[:max_entries]
+    return [e for _, e in scored[:max_entries]]
+
+
 # ─── jiuyan cookies 管理 ─────────────────────────────────
 
 JIUYAN_COOKIES_KEY = 'yd_reason/jiuyan_cookies.json'
@@ -570,7 +595,14 @@ def build_enhanced_keyword_prompt(reason, date, is_shouban_flag, concept_strengt
 
 
 def extract_keywords_enhanced(reason, date, is_shouban_flag, concept_strength, first_limit_time, jiuyan_stocks):
-    conceptmatch_lines = get_conceptmatch_text()
+    entries = get_conceptmatch()
+    filtered = filter_conceptmatch_by_reason(reason, entries)
+    conceptmatch_lines = '\n'.join(
+        f'{e["keyword"]}' + (f'：{"，".join(e["meanings"])}' if e['meanings'] else '')
+        for e in filtered
+    )
+    if len(filtered) < len(entries):
+        pass  # 过滤生效，减少 prompt 体积
     new_concepts = detect_new_concepts(jiuyan_stocks, get_conceptmatch_keywords())
     new_concept_note = ''
     if new_concepts:
