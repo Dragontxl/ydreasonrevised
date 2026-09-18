@@ -689,6 +689,9 @@ def compare_and_update(master, revised_stocks, date, concept_strength, first_lim
             llm_keyword_count += 1
             continue
 
+        # 更新 D 列为当日日期
+        master.set_cell(master_row_idx, 3, date)
+
         master_reason = master.rows[master_row_idx][2].strip() if len(master.rows[master_row_idx]) > 2 else ''
         revised_reason = stock['reason'].strip()
 
