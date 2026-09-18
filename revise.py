@@ -639,16 +639,34 @@ def extract_and_set_keywords(master, row_idx, stock, date, concept_strength, fir
     if not keywords:
         return
 
-    for ki, kw in enumerate(keywords):
-        master.set_cell(row_idx, 21 + ki, kw)
+    # 1. 先写 B 列（完整关键词，+ 连接）
+    b_value = '+'.join(keywords)
+    master.set_cell(row_idx, 1, b_value)
+
+    # 2. 从 B 列提取 boards.txt 前缀，写入 V/W/X 列
+    boards_set = get_boards_list_set()
+    v_keywords = []
+    for kw in keywords:
+        # 查找 boards.txt 中的前缀
+        prefix = None
+        for board in boards_set:
+            if kw.startswith(board):
+                prefix = board
+                break
+        # 有前缀则取前缀，否则取完整关键词
+        v_keywords.append(prefix if prefix else kw)
+
+    for ki, v_kw in enumerate(v_keywords):
+        master.set_cell(row_idx, 21 + ki, v_kw)
+    # 清空多余的列
     r = master.rows[row_idx]
-    clear_from = 21 + len(keywords)
+    clear_from = 21 + len(v_keywords)
     while clear_from < len(r) and r[clear_from].strip():
         r[clear_from] = ''
         clear_from += 1
-    master.set_cell(row_idx, 1, '+'.join(keywords))
 
-    v_col = keywords[0] if keywords else ''
+    # 3. concept 列取 V 列（前缀）
+    v_col = v_keywords[0] if v_keywords else ''
     if is_valid_concept(v_col):
         stock['concept'] = v_col
 
