@@ -647,14 +647,13 @@ def extract_and_set_keywords(master, row_idx, stock, date, concept_strength, fir
     boards_set = get_boards_list_set()
     v_keywords = []
     for kw in keywords:
-        # 查找 boards.txt 中的前缀
-        prefix = None
+        # 查找 boards.txt 中的前缀，优先匹配最长的
+        longest_prefix = None
         for board in boards_set:
-            if kw.startswith(board):
-                prefix = board
-                break
+            if kw.startswith(board) and len(board) > len(longest_prefix or ''):
+                longest_prefix = board
         # 有前缀则取前缀，否则取完整关键词
-        v_keywords.append(prefix if prefix else kw)
+        v_keywords.append(longest_prefix if longest_prefix else kw)
 
     for ki, v_kw in enumerate(v_keywords):
         master.set_cell(row_idx, 21 + ki, v_kw)
