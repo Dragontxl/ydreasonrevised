@@ -120,6 +120,22 @@ def send_email(subject, body):
         return False
 
 
+# ─── 企业微信 webhook ───────────────────────────────────
+WECOM_WEBHOOK_URL = 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=REDACTED_WECOM_KEY'
+
+def send_wecom(text):
+    try:
+        payload = {"msgtype": "markdown", "markdown": {"content": text}}
+        resp = requests.post(WECOM_WEBHOOK_URL, json=payload, timeout=15)
+        result = resp.json()
+        if result.get('errcode') != 0:
+            print(f'  ⚠️ 企业微信发送失败: {result}')
+        else:
+            print('  ✅ 企业微信通知已发送')
+    except Exception as e:
+        print(f'  ⚠️ 企业微信发送异常: {e}')
+
+
 # ─── LLM 客户端（双 key 轮询 + 节流退避） ────────────────
 
 _last_llm_ts = 0.0
@@ -832,6 +848,7 @@ def main():
         elapsed = time.time() - start_time
         summary = f'日期: {DATE}\n涨停股数: {len(revised)}\njiuyan: {len(jiuyan)} 只\n耗时: {elapsed:.0f}秒\n状态: 成功'
         send_email(f'[盘后精修] {DATE} 完成', summary)
+        send_wecom(f'### 盘后精修 {DATE} 完成\n> 涨停股数: {len(revised)}\n> jiuyan: {len(jiuyan)} 只\n> 耗时: {elapsed:.0f}秒')
 
         print(f'[盘后精修 v2] 完成 ✅ ({elapsed:.0f}s)', flush=True)
 
@@ -839,6 +856,7 @@ def main():
         elapsed = time.time() - start_time
         print(f'[盘后精修] 失败: {e}', flush=True)
         send_email(f'[盘后精修] {DATE} 失败', f'错误: {e}\n耗时: {elapsed:.0f}秒\n\n完整日志请查看运行记录。')
+        send_wecom(f'### 盘后精修 {DATE} 失败\n> 错误: {e}\n> 耗时: {elapsed:.0f}秒')
         raise
 
 
