@@ -350,8 +350,8 @@ def load_jiuyan(date):
             code = code.zfill(6)
             name = str(row[1] or '').strip()
             boards_str = str(row[4] or '').strip()
-            title = str(row[7] or '').strip() if len(row) > 7 else ''
-            content = str(row[8] or '').strip() if len(row) > 8 else ''
+            title = strip_wrapping_quotes(str(row[7] or '')) if len(row) > 7 else ''
+            content = strip_wrapping_quotes(str(row[8] or '')) if len(row) > 8 else ''
             if not code or code == '000000' or not code.isdigit():
                 continue
             if code not in stocks:
@@ -372,14 +372,31 @@ def llm_condense(name, code, content):
     return call_llm(prompt)
 
 
-# ─── 涨停原因序号化 ──────────────────────────────────────
+# ─── 涨停原因清洗 / 序号化 ───────────────────────────────
 
 _REASON_NUM_PREFIX = re.compile(r'^\s*(?:[（(]\s*\d{1,2}\s*[）)]|\d{1,2}\s*[、.．,:：)）])\s*')
+_QUOTE_CHARS = '"\'`\u201c\u201d\u2018\u2019'
+
+
+def strip_wrapping_quotes(s):
+    """去掉字符串首尾的引号（中英文引号、成对或落单）及首尾空白。"""
+    s = (s or '').strip()
+    changed = True
+    while changed:
+        changed = False
+        if s and s[0] in _QUOTE_CHARS:
+            s = s[1:].lstrip()
+            changed = True
+        if s and s[-1] in _QUOTE_CHARS:
+            s = s[:-1].rstrip()
+            changed = True
+    return s
 
 
 def format_numbered_reason(reason):
     """把涨停原因格式化为带序号的多条，拼接进同一个单元格。
 
+    - 先去掉每条原因首尾的引号（含落单的空引号）；
     - 以换行分隔为多条原因，去掉已有编号前缀后按 1、2、3、… 重新编号；
     - 只有一条原因时同样带序号（"1、…"）；
     - 多条原因用换行拼接，写入 C 列（涨停原因）同一个单元格，csv 会自动加引号包裹。
@@ -389,7 +406,9 @@ def format_numbered_reason(reason):
     text = str(reason).replace('\r\n', '\n').replace('\r', '\n')
     items = []
     for line in text.split('\n'):
-        core = _REASON_NUM_PREFIX.sub('', line).strip()
+        core = strip_wrapping_quotes(line)
+        core = _REASON_NUM_PREFIX.sub('', core).strip()
+        core = strip_wrapping_quotes(core)
         if core:
             items.append(core)
     if not items:
@@ -421,7 +440,7 @@ def build_revised(panzh_data, jiuyan_stocks):
     for idx, row in enumerate(reader, 1):
         if len(row) < 4:
             continue
-        code, name, concept, reason = row[0].strip(), row[1].strip(), row[2].strip(), row[3].strip()
+        code, name, concept, reason = row[0].strip(), row[1].strip(), row[2].strip(), strip_wrapping_quotes(row[3])
         boards = row[4].strip() if len(row) > 4 else ''
         code_key = code.split('.')[0].zfill(6)
         if idx % 20 == 0:
@@ -435,7 +454,7 @@ def build_revised(panzh_data, jiuyan_stocks):
         seen = set()
         for item in jy['items']:
             for text in (item.get('title'), item.get('content')):
-                t = (text or '').strip()
+                t = strip_wrapping_quotes(text)
                 if t and t not in seen:
                     seen.add(t)
                     all_contents.append(t)
@@ -445,7 +464,7 @@ def build_revised(panzh_data, jiuyan_stocks):
             revised.append({'code': code, 'name': name, 'concept': concept, 'reason': reason, 'boards': boards})
             continue
         jy_has_content += 1
-        condensed = llm_condense(name, code_key, combined)
+        condensed = strip_wrapping_quotes(llm_condense(name, code_key, combined))
         if condensed:
             llm_count += 1
         revised.append({'code': code, 'name': name, 'concept': concept,
