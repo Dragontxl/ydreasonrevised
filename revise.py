@@ -372,6 +372,31 @@ def llm_condense(name, code, content):
     return call_llm(prompt)
 
 
+# ─── 涨停原因序号化 ──────────────────────────────────────
+
+_REASON_NUM_PREFIX = re.compile(r'^\s*(?:[（(]\s*\d{1,2}\s*[）)]|\d{1,2}\s*[、.．,:：)）])\s*')
+
+
+def format_numbered_reason(reason):
+    """把涨停原因格式化为带序号的多条，拼接进同一个单元格。
+
+    - 以换行分隔为多条原因，去掉已有编号前缀后按 1、2、3、… 重新编号；
+    - 只有一条原因时同样带序号（"1、…"）；
+    - 多条原因用换行拼接，写入 C 列（涨停原因）同一个单元格，csv 会自动加引号包裹。
+    """
+    if not reason:
+        return ''
+    text = str(reason).replace('\r\n', '\n').replace('\r', '\n')
+    items = []
+    for line in text.split('\n'):
+        core = _REASON_NUM_PREFIX.sub('', line).strip()
+        if core:
+            items.append(core)
+    if not items:
+        return ''
+    return '\n'.join(f'{i}、{item}' for i, item in enumerate(items, 1))
+
+
 def build_revised(panzh_data, jiuyan_stocks):
     reader = csv.reader(io.StringIO(panzh_data.decode('utf-8-sig')))
     next(reader)
@@ -637,7 +662,7 @@ def add_new_stock(master, stock):
     code_key = stock['code'].split('.')[0].zfill(6)
     cells = [''] * 30
     cells[0] = stock['name']
-    cells[2] = stock['reason']
+    cells[2] = format_numbered_reason(stock['reason'])
     cells[20] = code_key
     return master.append_row(cells)
 
@@ -714,7 +739,7 @@ def compare_and_update(master, revised_stocks, date, concept_strength, first_lim
         llm_compare_count += 1
 
         if use_revised:
-            master.set_cell(master_row_idx, 2, revised_reason)
+            master.set_cell(master_row_idx, 2, format_numbered_reason(revised_reason))
             extract_and_set_keywords(master, master_row_idx, stock, date, concept_strength, first_limit_times, jiuyan_stocks)
             llm_keyword_count += 1
             v_col = master.rows[master_row_idx][21] if len(master.rows[master_row_idx]) > 21 else ''
@@ -848,7 +873,7 @@ def main():
         elapsed = time.time() - start_time
         summary = f'日期: {DATE}\n涨停股数: {len(revised)}\njiuyan: {len(jiuyan)} 只\n耗时: {elapsed:.0f}秒\n状态: 成功'
         send_email(f'[盘后精修] {DATE} 完成', summary)
-        send_wecom(f'### 盘后精修 {DATE} 完成\n> 涨停股数: {len(revised)}\n> jiuyan: {len(jiuyan)} 只\n> 耗时: {elapsed:.0f}秒')
+        send_wecom(f'### 盘后精修 {DATE} 完成\n> 涨停股数: {len(revised)}\n> jiuyan: {len(jiuyan)} 只\n> 耗时: {elapsed:.0f}秒\n> [查看 yd_reason.csv]({CDN_BASE}/yd_reason/yd_reason.csv)')
 
         print(f'[盘后精修 v2] 完成 ✅ ({elapsed:.0f}s)', flush=True)
 
@@ -856,7 +881,7 @@ def main():
         elapsed = time.time() - start_time
         print(f'[盘后精修] 失败: {e}', flush=True)
         send_email(f'[盘后精修] {DATE} 失败', f'错误: {e}\n耗时: {elapsed:.0f}秒\n\n完整日志请查看运行记录。')
-        send_wecom(f'### 盘后精修 {DATE} 失败\n> 错误: {e}\n> 耗时: {elapsed:.0f}秒')
+        send_wecom(f'### 盘后精修 {DATE} 失败\n> 错误: {e}\n> 耗时: {elapsed:.0f}秒\n> [查看 yd_reason.csv]({CDN_BASE}/yd_reason/yd_reason.csv)')
         raise
 
 
