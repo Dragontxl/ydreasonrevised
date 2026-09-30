@@ -512,12 +512,17 @@ class MasterState:
         self.rows[idx] = cells
         return idx
 
-    def serialize(self):
+    def serialize(self, cols=None):
         out = io.StringIO()
         w = csv.writer(out, lineterminator='\r\n')
-        w.writerow(self.header)
-        for r in self.rows:
-            w.writerow(r)
+        if cols is None:
+            w.writerow(self.header)
+            for r in self.rows:
+                w.writerow(r)
+        else:
+            w.writerow([self.header[i] if i < len(self.header) else '' for i in cols])
+            for r in self.rows:
+                w.writerow([r[i] if i < len(r) else '' for i in cols])
         return ('\ufeff' + out.getvalue()).encode('utf-8')
 
 
@@ -878,7 +883,7 @@ def main():
         r2_put(f'yd_reason/revised/{DATE}_yd_reason_today_revised.csv',
                serialize_revised(revised))
         r2_put('yd_reason/yd_reason.csv', master.serialize())
-        r2_put(f'yd_reason/{DATE}_yd_reason.csv', master.serialize())
+        r2_put(f'yd_reason/{DATE}_yd_reason.csv', master.serialize([0, 1]))
         r2_put(f'yd_reason/{DATE}_yd_reason_pub.csv', pub_csv)
 
         print('⑦ Purge CDN...', flush=True)
