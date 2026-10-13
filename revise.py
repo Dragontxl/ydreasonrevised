@@ -26,6 +26,9 @@ import requests
 DATE = os.environ.get('DATE') or datetime.datetime.now(
     datetime.timezone(datetime.timedelta(hours=8))
 ).strftime('%Y-%m-%d')
+# analyz_shpan 的 config.YD_REASON_FILENAME_TMPL 用 date8(20261013) 取号，
+# 故对齐补一个无横杠版本（R2 上两个 key 都上传，消费方无需改动）
+DATE8 = DATE.replace('-', '')
 R2_BUCKET = 'ashare'
 R2_ENDPOINT = f'https://{os.environ["R2_ACCOUNT_ID"]}.r2.cloudflarestorage.com'
 AGNES_URL = 'https://api.agnes-ai.cn/v1/chat/completions'
@@ -883,7 +886,9 @@ def main():
         r2_put(f'yd_reason/revised/{DATE}_yd_reason_today_revised.csv',
                serialize_revised(revised))
         r2_put('yd_reason/yd_reason.csv', master.serialize())
-        r2_put(f'yd_reason/{DATE}_yd_reason.csv', master.serialize([0, 1]))
+        ab_csv = master.serialize([0, 1])  # A/B 两列
+        r2_put(f'yd_reason/{DATE}_yd_reason.csv', ab_csv)
+        r2_put(f'yd_reason/{DATE8}_yd_reason.csv', ab_csv)
         r2_put(f'yd_reason/{DATE}_yd_reason_pub.csv', pub_csv)
 
         print('⑦ Purge CDN...', flush=True)
