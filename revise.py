@@ -231,6 +231,42 @@ def get_conceptmatch_keywords():
     return {e['keyword'] for e in get_conceptmatch()}
 
 
+# ─── boards/match.txt 板块名→概念名校正 ───────────────────
+
+_match_map_cache = None
+
+def get_match_map():
+    """加载 boards/match.txt：板块名 → 概念名 映射（':' 或 '：' 分隔，# 注释行跳过）。"""
+    global _match_map_cache
+    if _match_map_cache is not None:
+        return _match_map_cache
+    data = r2_get('boards/match.txt')
+    m = {}
+    if data:
+        for line in data.decode('utf-8-sig').splitlines():
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            sep = '：' if '：' in line else ':' if ':' in line else None
+            if sep:
+                k, v = line.split(sep, 1)
+                if k.strip() and v.strip():
+                    m[k.strip()] = v.strip()
+    _match_map_cache = m
+    return m
+
+
+def normalize_concept_by_boards(name):
+    """板块名 → 概念名：boards.txt 精确命中保持；match.txt 命中用映射；否则原样返回。"""
+    name = (name or '').strip()
+    if not name:
+        return ''
+    if name in get_boards_list_set():
+        return name
+    m = get_match_map()
+    return m.get(name, name)
+
+
 def filter_conceptmatch_by_reason(reason, entries, max_entries=30):
     """根据涨停原因筛选相关的 conceptmatch 条目，减小 prompt 体积"""
     reason_lower = reason.lower()
@@ -461,7 +497,7 @@ def build_revised(panzh_data, jiuyan_stocks):
                 if t and t not in seen:
                     seen.add(t)
                     all_contents.append(t)
-        combined = '\n'.join(all_contents)
+        combined = ''.join(f'{i + 1}、{t}。' for i, t in enumerate(all_contents))
         if not combined.strip():
             jy_empty += 1
             revised.append({'code': code, 'name': name, 'concept': concept, 'reason': reason, 'boards': boards})
@@ -470,6 +506,14 @@ def build_revised(panzh_data, jiuyan_stocks):
         condensed = strip_wrapping_quotes(llm_condense(name, code_key, combined))
         if condensed:
             llm_count += 1
+        # 板块名称替代概念：替代前先经 boards.txt / match.txt 校正
+        board_name = ''
+        for item in jy['items']:
+            b = (item.get('board') or '').strip()
+            if b:
+                board_name = b
+                break
+        concept = normalize_concept_by_boards(board_name) or concept
         revised.append({'code': code, 'name': name, 'concept': concept,
                         'reason': condensed or reason, 'boards': boards})
     print(f'   LLM 精简 {llm_count} 只 / 共 {len(revised)} 只', flush=True)
