@@ -671,6 +671,40 @@ def is_valid_concept(kw):
     return bool(kw) and len(kw) <= 8 and not re.search(r'[，。、；：,;]', kw)
 
 
+def _is_same_concept(kw, concept):
+    """判断关键词 kw 是否与 concept 相同/同义/变体，用于打头去重。
+
+    三层判定：
+      1) 精确相等
+      2) 去尾缀（概念/板块/板）后相等 或 前缀包含（PCB板 vs PCB、人工智能AIGC vs 人工智能）
+      3) conceptmatch.txt 反向命中：该行的 meanings 包含 concept 或 kw
+    """
+    if not kw or not concept:
+        return False
+    kw = kw.strip()
+    concept = concept.strip()
+    if kw == concept:
+        return True
+    if concept in kw or kw in concept:
+        return True
+    # 剥尾缀比较
+    def _strip(s):
+        for suf in ('概念', '板块', '板'):
+            if s.endswith(suf) and len(s) > len(suf):
+                return s[:-len(suf)]
+        return s
+    if _strip(kw) == _strip(concept):
+        return True
+    # conceptmatch 反向：keyword 的 meanings 命中对方
+    for e in get_conceptmatch():
+        meanings = e.get('meanings') or []
+        if concept in meanings and kw == e.get('keyword'):
+            return True
+        if kw in meanings and concept == e.get('keyword'):
+            return True
+    return False
+
+
 def build_enhanced_keyword_prompt(reason, date, is_shouban_flag, concept_strength, first_limit_time, conceptmatch_lines, new_concept_note=''):
     strength_text = ','.join(f'{k}:{v}' for k, v in list(concept_strength.items())[:8])
 
@@ -729,11 +763,12 @@ def extract_keywords_enhanced(reason, date, is_shouban_flag, concept_strength, f
 
 # ─── 逐股比较 + 关键词提取 ──────────────────────────────
 
-def add_new_stock(master, stock):
+def add_new_stock(master, stock, date):
     code_key = stock['code'].split('.')[0].zfill(6)
     cells = [''] * 30
     cells[0] = stock['name']
     cells[2] = format_numbered_reason(stock['reason'])
+    cells[3] = date
     cells[20] = code_key
     return master.append_row(cells)
 
@@ -748,6 +783,14 @@ def extract_and_set_keywords(master, row_idx, stock, date, concept_strength, fir
         reason, date, is_shouban_flag, concept_strength,
         first_limit_time, jiuyan_stocks
     )
+
+    # 盘后精修概念作为第一个关键词：先剔除 LLM 提取中与 concept 相同/同义/变体的词，
+    # 再固定把 concept 放第一位（V 列概念 = 盘后概念，与 revised.csv 一致）
+    concept = (stock.get('concept') or '').strip()
+    if concept and is_valid_concept(concept):
+        keywords = [k for k in keywords if not _is_same_concept(k, concept)]
+        keywords = [concept] + keywords
+    keywords = list(dict.fromkeys(keywords))
     if not keywords:
         return
 
@@ -795,7 +838,7 @@ def compare_and_update(master, revised_stocks, date, concept_strength, first_lim
         master_row_idx = master.by_code.get(code_key) or master.by_name.get(stock['name'])
 
         if master_row_idx is None:
-            row_idx = add_new_stock(master, stock)
+            row_idx = add_new_stock(master, stock, date)
             extract_and_set_keywords(master, row_idx, stock, date, concept_strength, first_limit_times, jiuyan_stocks)
             llm_keyword_count += 1
             continue
