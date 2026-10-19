@@ -893,12 +893,12 @@ def is_trading_day():
         req_id = f'{int(time.time()*1000)}-{os.urandom(4).hex()}'
         url = (
             f'https://np-listapi.eastmoney.com/comm/web/getNewsByColumns'
-            f'?client=web&biz=web_news_col&column=344&order=1&needInteractData=0'
+            f'?client=web&biz=web_news_col&column=1207&order=1&needInteractData=0'
             f'&page_index=1&page_size=100&req_trace={req_id}'
             f'&fields=code,showTime,title,mediaName,summary,image,url,uniqueUrl,Np_dst'
             f'&types=1,20&callback=_emcb'
         )
-        resp = requests.get(url, headers={'Referer': 'https://finance.eastmoney.com/a/ccjdd.html'}, timeout=10)
+        resp = requests.get(url, headers={'Referer': 'https://stock.eastmoney.com/a/czpnc.html'}, timeout=10)
         if not resp.ok:
             raise Exception(f'HTTP {resp.status_code}')
         body = resp.text.strip()
