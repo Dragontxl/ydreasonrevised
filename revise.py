@@ -17,9 +17,10 @@
   ALERT_SMTP_PASS        授权码
   ALERT_TO               收件人
 """
-import os, csv, json, io, datetime, time, re, smtplib, sys
+import os, csv, json, io, datetime, time, re, smtplib, sys, threading
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
+from concurrent.futures import ThreadPoolExecutor
 import requests
 
 # ─── 配置 ───────────────────────────────────────────────
@@ -139,23 +140,51 @@ def send_wecom(text):
         print(f'  ⚠️ 企业微信发送异常: {e}')
 
 
-# ─── LLM 客户端（双 key 轮询 + 节流退避） ────────────────
+# ─── LLM 客户端（多 key 并行槽 + 失败重试/轮询其它 key） ──
 
-_last_llm_ts = 0.0
-_LLM_MIN_INTERVAL = 0.3
-_key_idx = 0
+_LLM_MAX_ATTEMPTS = 3
 
-def call_llm(prompt, timeout=20):
-    global _last_llm_ts, _key_idx
+_key_free = {}
+_key_free_lock = threading.Lock()
+_key_rotate = 0
+
+
+def _init_key_slots():
+    global _key_free
+    with _key_free_lock:
+        if set(_key_free) != set(API_KEYS):
+            _key_free = {k: True for k in API_KEYS}
+
+
+def _acquire_key():
     if not API_KEYS:
         return None
-    for i in range(len(API_KEYS)):
-        key = API_KEYS[_key_idx % len(API_KEYS)]
-        _key_idx += 1
-        wait = _last_llm_ts + _LLM_MIN_INTERVAL - time.time()
-        if wait > 0:
-            time.sleep(wait)
-        _last_llm_ts = time.time()
+    _init_key_slots()
+    global _key_rotate
+    while True:
+        with _key_free_lock:
+            keys = list(_key_free.keys())
+            start = _key_rotate % len(keys)
+            _key_rotate += 1
+            for i in range(len(keys)):
+                k = keys[(start + i) % len(keys)]
+                if _key_free[k]:
+                    _key_free[k] = False
+                    return k
+        time.sleep(0.05)
+
+
+def _release_key(k):
+    with _key_free_lock:
+        _key_free[k] = True
+
+
+def call_llm(prompt, timeout=20):
+    """每个 key 同一时刻只跑 1 个任务；失败自动换其它 key 重试（最多 _LLM_MAX_ATTEMPTS 次）。"""
+    if not API_KEYS:
+        return None
+    for attempt in range(_LLM_MAX_ATTEMPTS):
+        key = _acquire_key()
         try:
             r = requests.post(AGNES_URL,
                 headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'},
@@ -165,14 +194,13 @@ def call_llm(prompt, timeout=20):
             if r.status_code == 200:
                 return r.json()['choices'][0]['message']['content'].strip()
             if r.status_code == 429:
-                time.sleep(3)
-                continue
-            if r.status_code == 401:
-                continue
+                time.sleep(min(1 + attempt * 2, 5))
         except requests.exceptions.Timeout:
-            continue
+            pass
         except Exception:
-            continue
+            pass
+        finally:
+            _release_key(key)
     return None
 
 
@@ -455,67 +483,62 @@ def format_numbered_reason(reason):
     return '\n'.join(f'{i}、{item}' for i, item in enumerate(items, 1))
 
 
+def _build_revised_one(args):
+    code, name, concept, reason, boards, code_key, jy = args
+    entry = {'code': code, 'name': name, 'concept': concept, 'reason': reason, 'boards': boards}
+    if not jy or not jy.get('items'):
+        return entry, 'none'
+    all_contents = []
+    seen = set()
+    for item in jy['items']:
+        for text in (item.get('title'), item.get('content')):
+            t = strip_wrapping_quotes(text)
+            if t and t not in seen:
+                seen.add(t)
+                all_contents.append(t)
+    combined = ''.join(f'{i + 1}、{t}。' for i, t in enumerate(all_contents))
+    if not combined.strip():
+        return entry, 'empty'
+    condensed = strip_wrapping_quotes(llm_condense(name, code_key, combined))
+    # 板块名称替代概念：替代前先经 boards.txt / match.txt 校正
+    board_name = ''
+    for item in jy['items']:
+        b = (item.get('board') or '').strip()
+        if b:
+            board_name = b
+            break
+    entry['concept'] = normalize_concept_by_boards(board_name) or concept
+    entry['reason'] = condensed or reason
+    return entry, 'llm' if condensed else 'pass'
+
+
 def build_revised(panzh_data, jiuyan_stocks):
     reader = csv.reader(io.StringIO(panzh_data.decode('utf-8-sig')))
     next(reader)
-    revised = []
-    llm_count = 0
-    jy_found = 0
-    jy_empty = 0
-    jy_has_content = 0
-    total = sum(1 for _ in csv.reader(io.StringIO(panzh_data.decode('utf-8-sig')))) - 1
-    print(f'   共 {total} 只股票待处理', flush=True)
-    # 调试：显示前5只股票代码格式
-    sample_codes = []
-    for idx2, row2 in enumerate(csv.reader(io.StringIO(panzh_data.decode('utf-8-sig')))):
-        if idx2 == 0:
-            continue
-        if idx2 > 5:
-            break
-        if len(row2) >= 1:
-            c = row2[0].strip().split('.')[0].zfill(6)
-            sample_codes.append(c)
-    print(f'   panzh 代码示例: {sample_codes}', flush=True)
-    for idx, row in enumerate(reader, 1):
+    tasks = []
+    total = 0
+    for row in reader:
         if len(row) < 4:
             continue
+        total += 1
         code, name, concept, reason = row[0].strip(), row[1].strip(), row[2].strip(), strip_wrapping_quotes(row[3])
         boards = row[4].strip() if len(row) > 4 else ''
         code_key = code.split('.')[0].zfill(6)
-        if idx % 20 == 0:
-            print(f'   进度: {idx}/{total}', flush=True)
-        jy = jiuyan_stocks.get(code_key)
-        if not jy or not jy.get('items'):
-            revised.append({'code': code, 'name': name, 'concept': concept, 'reason': reason, 'boards': boards})
-            continue
-        jy_found += 1
-        all_contents = []
-        seen = set()
-        for item in jy['items']:
-            for text in (item.get('title'), item.get('content')):
-                t = strip_wrapping_quotes(text)
-                if t and t not in seen:
-                    seen.add(t)
-                    all_contents.append(t)
-        combined = ''.join(f'{i + 1}、{t}。' for i, t in enumerate(all_contents))
-        if not combined.strip():
-            jy_empty += 1
-            revised.append({'code': code, 'name': name, 'concept': concept, 'reason': reason, 'boards': boards})
-            continue
-        jy_has_content += 1
-        condensed = strip_wrapping_quotes(llm_condense(name, code_key, combined))
-        if condensed:
-            llm_count += 1
-        # 板块名称替代概念：替代前先经 boards.txt / match.txt 校正
-        board_name = ''
-        for item in jy['items']:
-            b = (item.get('board') or '').strip()
-            if b:
-                board_name = b
-                break
-        concept = normalize_concept_by_boards(board_name) or concept
-        revised.append({'code': code, 'name': name, 'concept': concept,
-                        'reason': condensed or reason, 'boards': boards})
+        tasks.append((code, name, concept, reason, boards, code_key, jiuyan_stocks.get(code_key)))
+    print(f'   共 {total} 只股票待处理', flush=True)
+
+    workers = min(5, len(API_KEYS)) if API_KEYS else 5
+    if workers > 1 and len(tasks) > 1:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            results = list(ex.map(_build_revised_one, tasks))
+    else:
+        results = [_build_revised_one(t) for t in tasks]
+
+    revised = [r for r, _ in results]
+    llm_count = sum(1 for _, st in results if st == 'llm')
+    jy_found = sum(1 for _, st in results if st != 'none')
+    jy_empty = sum(1 for _, st in results if st == 'empty')
+    jy_has_content = sum(1 for _, st in results if st in ('llm', 'pass'))
     print(f'   LLM 精简 {llm_count} 只 / 共 {len(revised)} 只', flush=True)
     print(f'   jiuyan 匹配: {jy_found} 只, 内容为空: {jy_empty} 只, 有内容: {jy_has_content} 只', flush=True)
     return revised
@@ -773,16 +796,16 @@ def add_new_stock(master, stock, date):
     return master.append_row(cells)
 
 
-def extract_and_set_keywords(master, row_idx, stock, date, concept_strength, first_limit_times, jiuyan_stocks):
+def extract_and_set_keywords(master, row_idx, stock, date, concept_strength, first_limit_times, jiuyan_stocks, keywords=None):
     reason = stock['reason']
     code_key = stock['code'].split('.')[0].zfill(6)
-    is_shouban_flag = is_shouban(stock)
-    first_limit_time = first_limit_times.get(code_key, '')
-
-    keywords = extract_keywords_enhanced(
-        reason, date, is_shouban_flag, concept_strength,
-        first_limit_time, jiuyan_stocks
-    )
+    if keywords is None:
+        is_shouban_flag = is_shouban(stock)
+        first_limit_time = first_limit_times.get(code_key, '')
+        keywords = extract_keywords_enhanced(
+            reason, date, is_shouban_flag, concept_strength,
+            first_limit_time, jiuyan_stocks
+        )
 
     # 盘后精修概念作为第一个关键词：先剔除 LLM 提取中与 concept 相同/同义/变体的词，
     # 再固定把 concept 放第一位（V 列概念 = 盘后概念，与 revised.csv 一致）
@@ -825,37 +848,54 @@ def extract_and_set_keywords(master, row_idx, stock, date, concept_strength, fir
         stock['concept'] = v_col
 
 
+def _plan_stock(args):
+    stock, master, date, concept_strength, first_limit_times, jiuyan_stocks = args
+    code_key = stock['code'].split('.')[0].zfill(6)
+    master_row_idx = master.by_code.get(code_key) or master.by_name.get(stock['name'])
+    use_revised = None
+    if master_row_idx is not None:
+        master_reason = master.rows[master_row_idx][2].strip() if len(master.rows[master_row_idx]) > 2 else ''
+        revised_reason = stock['reason'].strip()
+        use_revised = llm_compare_reasons(master_reason, revised_reason, stock['name'], code_key)
+    need_keywords = (master_row_idx is None) or bool(use_revised)
+    keywords = []
+    if need_keywords:
+        keywords = extract_keywords_enhanced(
+            stock['reason'], date, is_shouban(stock), concept_strength,
+            first_limit_times.get(code_key, ''), jiuyan_stocks
+        )
+    return stock, master_row_idx, use_revised, keywords
+
+
 def compare_and_update(master, revised_stocks, date, concept_strength, first_limit_times, jiuyan_stocks):
-    llm_compare_count = 0
-    llm_keyword_count = 0
     total = len(revised_stocks)
     print(f'   共 {total} 只股票待比较', flush=True)
 
-    for idx, stock in enumerate(revised_stocks, 1):
-        code_key = stock['code'].split('.')[0].zfill(6)
-        if idx % 20 == 0:
-            print(f'   进度: {idx}/{total}', flush=True)
-        master_row_idx = master.by_code.get(code_key) or master.by_name.get(stock['name'])
+    args = [(s, master, date, concept_strength, first_limit_times, jiuyan_stocks) for s in revised_stocks]
+    workers = min(5, len(API_KEYS)) if API_KEYS else 5
+    if workers > 1 and len(args) > 1:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            plans = list(ex.map(_plan_stock, args))
+    else:
+        plans = [_plan_stock(a) for a in args]
 
+    llm_compare_count = 0
+    llm_keyword_count = 0
+    for stock, master_row_idx, use_revised, keywords in plans:
         if master_row_idx is None:
-            row_idx = add_new_stock(master, stock, date)
-            extract_and_set_keywords(master, row_idx, stock, date, concept_strength, first_limit_times, jiuyan_stocks)
             llm_keyword_count += 1
+            row_idx = add_new_stock(master, stock, date)
+            extract_and_set_keywords(master, row_idx, stock, date, concept_strength, first_limit_times, jiuyan_stocks, keywords=keywords)
             continue
 
         # 更新 D 列为当日日期
         master.set_cell(master_row_idx, 3, date)
 
-        master_reason = master.rows[master_row_idx][2].strip() if len(master.rows[master_row_idx]) > 2 else ''
-        revised_reason = stock['reason'].strip()
-
-        use_revised = llm_compare_reasons(master_reason, revised_reason, stock['name'], code_key)
         llm_compare_count += 1
-
         if use_revised:
-            master.set_cell(master_row_idx, 2, format_numbered_reason(revised_reason))
-            extract_and_set_keywords(master, master_row_idx, stock, date, concept_strength, first_limit_times, jiuyan_stocks)
             llm_keyword_count += 1
+            master.set_cell(master_row_idx, 2, format_numbered_reason(stock['reason'].strip()))
+            extract_and_set_keywords(master, master_row_idx, stock, date, concept_strength, first_limit_times, jiuyan_stocks, keywords=keywords)
             v_col = master.rows[master_row_idx][21] if len(master.rows[master_row_idx]) > 21 else ''
             if v_col and is_valid_concept(v_col):
                 stock['concept'] = v_col
