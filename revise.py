@@ -17,7 +17,7 @@
   ALERT_SMTP_PASS        授权码
   ALERT_TO               收件人
 """
-import os, csv, json, io, datetime, time, re, smtplib, sys, threading
+import os, csv, json, io, datetime, time, re, smtplib, sys, threading, difflib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from concurrent.futures import ThreadPoolExecutor
@@ -42,6 +42,7 @@ API_KEYS = [k for k in [
     os.environ.get('AGNES_API_KEY_5'),
 ] if k]
 CDN_BASE = os.environ.get('CDN_BASE', 'https://ashare.ldragon.xyz')
+DRY_RUN = '--dry-run' in sys.argv
 
 # S3 客户端（延迟初始化，避免模块加载时卡住）
 s3 = None
@@ -68,6 +69,14 @@ def r2_get(key):
 
 
 def r2_put(key, data, ct='text/csv; charset=utf-8'):
+    if DRY_RUN:
+        outdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'out')
+        os.makedirs(outdir, exist_ok=True)
+        fn = os.path.join(outdir, key.replace('/', '__'))
+        with open(fn, 'wb') as f:
+            f.write(data)
+        print(f'  🧪 [dry-run] {key} -> {fn} ({len(data)} bytes)')
+        return
     get_s3().put_object(Bucket=R2_BUCKET, Key=key, Body=data, ContentType=ct)
     print(f'  ✅ s3://{R2_BUCKET}/{key} ({len(data)} bytes)')
 
@@ -144,6 +153,24 @@ def send_wecom(text):
 
 _LLM_MAX_ATTEMPTS = 3
 
+LLM_STATS = {'ok': 0, '429': 0, 'timeout': 0, 'error': 0}
+_llm_stats_lock = threading.Lock()
+
+
+def _bump_stat(kind):
+    with _llm_stats_lock:
+        LLM_STATS[kind] = LLM_STATS.get(kind, 0) + 1
+
+
+def llm_stats_summary():
+    total = sum(LLM_STATS.values())
+    if not total:
+        return 'LLM: 未调用'
+    fail = total - LLM_STATS.get('ok', 0)
+    return (f"LLM: 成功 {LLM_STATS.get('ok', 0)}/{total}，失败 {fail} "
+            f"(429={LLM_STATS.get('429', 0)}, timeout={LLM_STATS.get('timeout', 0)}, "
+            f"error={LLM_STATS.get('error', 0)})")
+
 _key_free = {}
 _key_free_lock = threading.Lock()
 _key_rotate = 0
@@ -182,9 +209,12 @@ def _release_key(k):
 def call_llm(prompt, timeout=20):
     """每个 key 同一时刻只跑 1 个任务；失败自动换其它 key 重试（最多 _LLM_MAX_ATTEMPTS 次）。"""
     if not API_KEYS:
+        _bump_stat('error')
         return None
+    last_status = ''
     for attempt in range(_LLM_MAX_ATTEMPTS):
         key = _acquire_key()
+        key_tail = (key or '')[-6:]
         try:
             r = requests.post(AGNES_URL,
                 headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'},
@@ -192,15 +222,28 @@ def call_llm(prompt, timeout=20):
                       'max_tokens': 300, 'temperature': 0.3},
                 timeout=timeout)
             if r.status_code == 200:
+                _bump_stat('ok')
                 return r.json()['choices'][0]['message']['content'].strip()
+            last_status = str(r.status_code)
             if r.status_code == 429:
-                time.sleep(min(1 + attempt * 2, 5))
+                _bump_stat('429')
+                print(f'  ⚠️ LLM 429 (key=…{key_tail}, 第 {attempt + 1}/{_LLM_MAX_ATTEMPTS} 次)', flush=True)
+                time.sleep(min(2 ** attempt, 8))
+            elif r.status_code in (401, 403):
+                _bump_stat('error')
+                print(f'  ⚠️ LLM {r.status_code} (key=…{key_tail} 无效/无权限)', flush=True)
+            else:
+                _bump_stat('error')
+                print(f'  ⚠️ LLM HTTP {r.status_code} (key=…{key_tail})', flush=True)
         except requests.exceptions.Timeout:
-            pass
-        except Exception:
-            pass
+            _bump_stat('timeout')
+            print(f'  ⚠️ LLM 超时 (key=…{key_tail}, 第 {attempt + 1}/{_LLM_MAX_ATTEMPTS} 次)', flush=True)
+        except Exception as e:
+            _bump_stat('error')
+            print(f'  ⚠️ LLM 异常: {type(e).__name__}: {e}', flush=True)
         finally:
             _release_key(key)
+    print(f'  ❌ LLM 调用失败（最后状态 {last_status or "n/a"}）', flush=True)
     return None
 
 
@@ -483,6 +526,62 @@ def format_numbered_reason(reason):
     return '\n'.join(f'{i}、{item}' for i, item in enumerate(items, 1))
 
 
+_NUM_LINE = re.compile(r'^(\d{1,2})、')
+
+
+def normalize_reason_lines(cell):
+    """去引号 → 拆行 → 去编号 → 去空白，返回纯内容行列表（用于比较/校验）。"""
+    lines = []
+    text = str(cell or '').replace('\r\n', '\n').replace('\r', '\n')
+    for line in text.split('\n'):
+        s = strip_wrapping_quotes(line)
+        s = _REASON_NUM_PREFIX.sub('', s).strip()
+        s = strip_wrapping_quotes(s)
+        if s:
+            lines.append(s)
+    return lines
+
+
+def is_numbered(cell):
+    """判断单元格是否是规范的 1、2、3、… 单格多行编号（连续且从 1 开始）。"""
+    lines = [l.strip() for l in str(cell or '').replace('\r\n', '\n').split('\n') if l.strip()]
+    if not lines:
+        return False
+    for i, line in enumerate(lines, 1):
+        m = _NUM_LINE.match(line)
+        if not m or int(m.group(1)) != i:
+            return False
+    return True
+
+
+def decide_update(master_cell, revised_cell, name='', code=''):
+    """是否用 revised 覆盖 master C 列。
+
+    确定性规则优先，LLM 只处理“行数相同但措辞不同”的情况：
+      1. revised 为空 → 不更新
+      2. master 为空 → 更新
+      3. 规范化后内容相同 → 仅在 master 编号/引号不合规时才重写
+      4. 行数不同（多/少一条公告、季报等）→ 直接更新
+      5. 行数相同、措辞不同 → LLM 严格比较；失败则用相似度兜底
+    """
+    m = normalize_reason_lines(master_cell)
+    r = normalize_reason_lines(revised_cell)
+    if not r:
+        return False
+    if not m:
+        return True
+    if m == r:
+        return not is_numbered(master_cell)
+    if len(m) != len(r):
+        return True
+
+    verdict = llm_compare_reasons(m, r, name, code)
+    if verdict is not None:
+        return verdict
+    ratio = difflib.SequenceMatcher(None, '\n'.join(m), '\n'.join(r)).ratio()
+    return ratio < 0.90
+
+
 def _build_revised_one(args):
     code, name, concept, reason, boards, code_key, jy = args
     entry = {'code': code, 'name': name, 'concept': concept, 'reason': reason, 'boards': boards}
@@ -558,13 +657,16 @@ def serialize_revised(revised):
 class MasterState:
     def __init__(self, csv_data):
         self.rows, self.header, self.by_code, self.by_name = [], [], {}, {}
+        self.code_rows = {}
         if csv_data:
             reader = csv.reader(io.StringIO(csv_data.decode('utf-8-sig')))
             self.header = next(reader, [])
             for i, row in enumerate(reader):
                 self.rows.append(row)
                 if len(row) > 20 and row[20].strip():
-                    self.by_code[row[20].strip().zfill(6)] = i
+                    k = row[20].strip().zfill(6)
+                    self.by_code[k] = i
+                    self.code_rows.setdefault(k, []).append(i)
                 if row and row[0].strip():
                     self.by_name[row[0].strip()] = i
 
@@ -596,26 +698,36 @@ class MasterState:
         return ('\ufeff' + out.getvalue()).encode('utf-8')
 
 
-# ─── LLM 比较涨停原因 ───────────────────────────────────
+# ─── LLM 比较涨停原因（仅供 decide_update 兜底） ─────────
 
-def llm_compare_reasons(master_reason, revised_reason, stock_name, code):
-    if not master_reason and revised_reason:
+def llm_compare_reasons(master_lines, revised_lines, stock_name, code):
+    """严格比较两个“已规范化行列表”。True=不同(应更新)，False=相同，None=调用失败。"""
+    a = '\n'.join(master_lines) if isinstance(master_lines, list) else str(master_lines or '')
+    b = '\n'.join(revised_lines) if isinstance(revised_lines, list) else str(revised_lines or '')
+    if not a and b:
         return True
-    if not revised_reason:
+    if not b:
         return False
-    if master_reason == revised_reason:
+    if a == b:
         return False
 
-    prompt = f"比较两段涨停原因是否内容和排序基本一致。A:{master_reason}\nB:{revised_reason}\n一致输出SAME，不同输出DIFFERENT"
+    prompt = (
+        "逐条比较两段涨停原因的条目数量与内容。\n"
+        "规则：条目数量不同、或任一条目缺失/含义不同 → DIFFERENT；\n"
+        "      仅措辞不同但每条含义一致 → SAME。\n"
+        f"A:\n{a}\nB:\n{b}\n"
+        "只输出 SAME 或 DIFFERENT。"
+    )
 
     result = call_llm(prompt)
-    if result:
-        result = result.strip().upper()
-        if 'SAME' in result:
-            return False
-        if 'DIFFERENT' in result:
-            return True
-    return False
+    if not result:
+        return None
+    result = result.strip().upper()
+    if 'DIFFERENT' in result:
+        return True
+    if 'SAME' in result:
+        return False
+    return None
 
 
 # ─── 概念强度 + 首次涨停时间 ────────────────────────────
@@ -660,17 +772,21 @@ def detect_new_concepts(jiuyan_stocks, conceptmatch_keywords):
 
 # ─── 同前缀关键词合并 ───────────────────────────────────
 
+def longest_board_prefix(kw):
+    """返回 boards.txt 中能匹配到的最长前缀；没有则返回 ''。"""
+    best = ''
+    for board in get_boards_list_set():
+        if board and kw.startswith(board) and len(board) > len(best):
+            best = board
+    return best
+
+
 def merge_prefix_keywords(keywords):
-    boards_set = get_boards_list_set()
     result = []
     prefix_map = {}
     for kw in keywords:
-        found_prefix = None
-        for board in boards_set:
-            if kw.startswith(board) and len(kw) > len(board):
-                found_prefix = board
-                break
-        if found_prefix:
+        found_prefix = longest_board_prefix(kw) if len(kw) > 0 else ''
+        if found_prefix and len(kw) > len(found_prefix):
             suffix = kw[len(found_prefix):]
             prefix_map.setdefault(found_prefix, []).append(suffix)
         else:
@@ -695,20 +811,18 @@ def is_valid_concept(kw):
 
 
 def _is_same_concept(kw, concept):
-    """判断关键词 kw 是否与 concept 相同/同义/变体，用于打头去重。
+    """判断关键词 kw 是否与 concept 相同/同义，用于打头去重。
 
-    三层判定：
+    只做保守判定，避免“机器人 vs 人形机器人”“AI硬件 vs AI”这类子类词被误删：
       1) 精确相等
-      2) 去尾缀（概念/板块/板）后相等 或 前缀包含（PCB板 vs PCB、人工智能AIGC vs 人工智能）
-      3) conceptmatch.txt 反向命中：该行的 meanings 包含 concept 或 kw
+      2) 去尾缀（概念/板块/板）后相等（PCB板 vs PCB）
+      3) conceptmatch.txt 精确互命中（keyword ↔ meanings）
     """
     if not kw or not concept:
         return False
     kw = kw.strip()
     concept = concept.strip()
     if kw == concept:
-        return True
-    if concept in kw or kw in concept:
         return True
     # 剥尾缀比较
     def _strip(s):
@@ -718,7 +832,7 @@ def _is_same_concept(kw, concept):
         return s
     if _strip(kw) == _strip(concept):
         return True
-    # conceptmatch 反向：keyword 的 meanings 命中对方
+    # conceptmatch 精确互命中（不做子串判断）
     for e in get_conceptmatch():
         meanings = e.get('meanings') or []
         if concept in meanings and kw == e.get('keyword'):
@@ -752,6 +866,63 @@ def build_enhanced_keyword_prompt(reason, date, is_shouban_flag, concept_strengt
 4. 输出JSON数组，如["公告","芯片","算力"]"""
 
 
+def strip_code_fence(s):
+    """去掉 ```json 围栏/说明文字，尽量取出 JSON 数组本体。"""
+    s = (s or '').strip()
+    if s.startswith('```'):
+        s = re.sub(r'^```[a-zA-Z]*\s*', '', s)
+        s = re.sub(r'\s*```\s*$', '', s)
+    if '[' in s and ']' in s:
+        s = s[s.index('['): s.rindex(']') + 1]
+    return s.strip()
+
+
+def clean_keyword_token(kw):
+    """清洗单个关键词：去引号/空白/标点；过长时退回最长 boards 前缀。"""
+    kw = strip_wrapping_quotes(str(kw or ''))
+    kw = re.sub(r'[\s\u3000]+', '', kw)
+    if not kw:
+        return ''
+    kw = re.split(r'[，。；：,;]', kw)[0].strip()
+    if not kw:
+        return ''
+    if len(kw) > 8:
+        p = longest_board_prefix(kw)
+        if p:
+            return p
+        if len(kw) > 12:
+            return ''
+    return kw
+
+
+def fallback_keywords(reason, concept, max_kw=5):
+    """LLM 不可用时的规则兜底：用 conceptmatch / boards 词表对原因做匹配。"""
+    text = '；'.join(normalize_reason_lines(reason))
+    if not text:
+        return []
+    hits = []
+    for e in get_conceptmatch():
+        kw = (e.get('keyword') or '').strip()
+        if not kw or kw == concept:
+            continue
+        if kw in text:
+            hits.append(kw)
+            continue
+        for m in e.get('meanings') or []:
+            if m and m in text:
+                hits.append(kw)
+                break
+    for b in get_boards_list_set():
+        if b and b != concept and b in text:
+            hits.append(b)
+    out = []
+    for kw in sorted(set(hits), key=len, reverse=True):
+        kw = clean_keyword_token(kw)
+        if kw and kw != concept and kw not in out:
+            out.append(kw)
+    return out[:max_kw]
+
+
 def extract_keywords_enhanced(reason, date, is_shouban_flag, concept_strength, first_limit_time, jiuyan_stocks):
     entries = get_conceptmatch()
     filtered = filter_conceptmatch_by_reason(reason, entries)
@@ -772,16 +943,19 @@ def extract_keywords_enhanced(reason, date, is_shouban_flag, concept_strength, f
         first_limit_time, conceptmatch_lines, new_concept_note
     )
     result = call_llm(prompt)
-    if result:
-        try:
-            kws = json.loads(result)
-            if isinstance(kws, list):
-                cleaned = [str(k).strip() for k in kws if str(k).strip()]
-                cleaned = list(dict.fromkeys(cleaned))
-                return merge_prefix_keywords(cleaned)
-        except Exception:
-            pass
-    return []
+    if result is None:
+        return None                     # 调用失败（与“确实没有关键词”区分）
+    try:
+        data = json.loads(strip_code_fence(result))
+    except Exception:
+        print(f'  ⚠️ 关键词 JSON 解析失败: {result[:100]!r}', flush=True)
+        return None
+    if not isinstance(data, list):
+        return None
+    cleaned = [clean_keyword_token(k) for k in data]
+    cleaned = [k for k in cleaned if k]
+    cleaned = list(dict.fromkeys(cleaned))
+    return merge_prefix_keywords(cleaned)
 
 
 # ─── 逐股比较 + 关键词提取 ──────────────────────────────
@@ -796,16 +970,32 @@ def add_new_stock(master, stock, date):
     return master.append_row(cells)
 
 
-def extract_and_set_keywords(master, row_idx, stock, date, concept_strength, first_limit_times, jiuyan_stocks, keywords=None):
+_WEAK_KEYWORDS = {'公告', '其他', 'ST板块', 'ST', '业绩'}
+
+
+def is_weak_keyword(kw):
+    """信息量过低的关键词：单独作为 B 列没有区分度。"""
+    return (kw or '').strip() in _WEAK_KEYWORDS
+
+
+def extract_and_set_keywords(master, row_idx, stock, date, concept_strength, first_limit_times, jiuyan_stocks, keywords=None, precomputed=False, existing_b='', preserve_b=False):
     reason = stock['reason']
     code_key = stock['code'].split('.')[0].zfill(6)
-    if keywords is None:
+    if not precomputed:
         is_shouban_flag = is_shouban(stock)
         first_limit_time = first_limit_times.get(code_key, '')
         keywords = extract_keywords_enhanced(
             reason, date, is_shouban_flag, concept_strength,
             first_limit_time, jiuyan_stocks
         )
+    if keywords is None:
+        # LLM 失败 → 规则兜底，避免 B 列退化成只有概念
+        keywords = fallback_keywords(reason, (stock.get('concept') or '').strip())
+        print(f"  ⚠️ 关键词提取失败，规则回退 {stock.get('name', '')}: {'+'.join(keywords) or '(空)'}", flush=True)
+
+    # 关键词语义清洗（去引号/标点/超长）
+    keywords = [clean_keyword_token(k) for k in (keywords or [])]
+    keywords = [k for k in keywords if k]
 
     # 盘后精修概念作为第一个关键词：先剔除 LLM 提取中与 concept 相同/同义/变体的词，
     # 再固定把 concept 放第一位（V 列概念 = 盘后概念，与 revised.csv 一致）
@@ -816,6 +1006,17 @@ def extract_and_set_keywords(master, row_idx, stock, date, concept_strength, fir
     keywords = list(dict.fromkeys(keywords))
     if not keywords:
         return
+
+    # 保护已有 B/V，避免降级：
+    #   1) 新结果只剩一个“公告/其他/ST板块”这类低信息词
+    #   2) LLM 失败走规则兜底时，兜底词数比老 B 少（信息量下降）
+    if existing_b.strip():
+        single_weak = len(keywords) == 1 and is_weak_keyword(keywords[0])
+        old_count = len([x for x in existing_b.split('+') if x.strip()])
+        fallback_loss = preserve_b and len(keywords) < old_count
+        if single_weak or fallback_loss:
+            print(f"  🛡️ 保留原 B 列（新结果 {'+'.join(keywords) or '(空)'}，老 B {old_count} 词）: {stock.get('name', '')} = {existing_b}", flush=True)
+            return
 
     # 1. 先写 B 列（完整关键词，+ 连接）
     b_value = '+'.join(keywords)
@@ -848,23 +1049,71 @@ def extract_and_set_keywords(master, row_idx, stock, date, concept_strength, fir
         stock['concept'] = v_col
 
 
+MASTER_CONFLICTS = []
+_conflict_lock = threading.Lock()
+
+
+def find_master_row(master, code_key, name):
+    """按代码匹配，并用名称/同名行消歧，避免脏代码把内容写到别的股票。
+
+    - 该代码只有 1 行：直接用它（名称不同视为改名/ST，照常更新）
+    - 该代码有多行：只在候选行里按名称找；找不到则退回全局名称匹配
+    """
+    rows = master.code_rows.get(code_key) if hasattr(master, 'code_rows') else None
+    if not rows:
+        return master.by_name.get(name.strip())
+
+    def _row_name(i):
+        return (master.rows[i][0] if master.rows[i] else '').strip()
+
+    if len(rows) == 1:
+        i = rows[0]
+        if name.strip() and _row_name(i) != name.strip():
+            with _conflict_lock:
+                MASTER_CONFLICTS.append({'code': code_key, 'revised': name.strip(),
+                                         'master': _row_name(i), 'row': i,
+                                         'resolution': 'update-renamed'})
+        return i
+
+    cands = [i for i in rows if _row_name(i) == name.strip()]
+    if cands:
+        # 同名多行：优先 C 非空，其次取更靠后的行（较新）
+        cands.sort(key=lambda i: (bool((master.rows[i][2] if len(master.rows[i]) > 2 else '').strip()), i),
+                   reverse=True)
+        return cands[0]
+
+    with _conflict_lock:
+        MASTER_CONFLICTS.append({'code': code_key, 'revised': name.strip(),
+                                 'master': ' / '.join(_row_name(i) for i in rows),
+                                 'row': rows[-1], 'resolution': 'name-fallback'})
+    return master.by_name.get(name.strip())
+
+
 def _plan_stock(args):
     stock, master, date, concept_strength, first_limit_times, jiuyan_stocks = args
     code_key = stock['code'].split('.')[0].zfill(6)
-    master_row_idx = master.by_code.get(code_key) or master.by_name.get(stock['name'])
+    master_row_idx = find_master_row(master, code_key, stock['name'])
     use_revised = None
+    format_only = False
     if master_row_idx is not None:
         master_reason = master.rows[master_row_idx][2].strip() if len(master.rows[master_row_idx]) > 2 else ''
         revised_reason = stock['reason'].strip()
-        use_revised = llm_compare_reasons(master_reason, revised_reason, stock['name'], code_key)
-    need_keywords = (master_row_idx is None) or bool(use_revised)
-    keywords = []
+        use_revised = decide_update(master_reason, revised_reason, stock['name'], code_key)
+        # 仅格式修复（内容相同、只是缺序号/多引号）时不动 B/V，避免把好关键词洗掉
+        format_only = bool(use_revised
+                           and normalize_reason_lines(master_reason) == normalize_reason_lines(revised_reason)
+                           and not is_numbered(master_reason))
+    need_keywords = (master_row_idx is None) or (bool(use_revised) and not format_only)
+    keywords = None
+    kw_fallback = False
     if need_keywords:
         keywords = extract_keywords_enhanced(
             stock['reason'], date, is_shouban(stock), concept_strength,
             first_limit_times.get(code_key, ''), jiuyan_stocks
         )
-    return stock, master_row_idx, use_revised, keywords
+        if keywords is None:
+            kw_fallback = True
+    return stock, master_row_idx, use_revised, keywords, format_only, kw_fallback
 
 
 def compare_and_update(master, revised_stocks, date, concept_strength, first_limit_times, jiuyan_stocks):
@@ -881,11 +1130,11 @@ def compare_and_update(master, revised_stocks, date, concept_strength, first_lim
 
     llm_compare_count = 0
     llm_keyword_count = 0
-    for stock, master_row_idx, use_revised, keywords in plans:
+    for stock, master_row_idx, use_revised, keywords, format_only, kw_fallback in plans:
         if master_row_idx is None:
             llm_keyword_count += 1
             row_idx = add_new_stock(master, stock, date)
-            extract_and_set_keywords(master, row_idx, stock, date, concept_strength, first_limit_times, jiuyan_stocks, keywords=keywords)
+            extract_and_set_keywords(master, row_idx, stock, date, concept_strength, first_limit_times, jiuyan_stocks, keywords=keywords, precomputed=True, preserve_b=kw_fallback)
             continue
 
         # 更新 D 列为当日日期
@@ -893,14 +1142,20 @@ def compare_and_update(master, revised_stocks, date, concept_strength, first_lim
 
         llm_compare_count += 1
         if use_revised:
-            llm_keyword_count += 1
+            existing_b = master.rows[master_row_idx][1].strip() if len(master.rows[master_row_idx]) > 1 else ''
             master.set_cell(master_row_idx, 2, format_numbered_reason(stock['reason'].strip()))
-            extract_and_set_keywords(master, master_row_idx, stock, date, concept_strength, first_limit_times, jiuyan_stocks, keywords=keywords)
-            v_col = master.rows[master_row_idx][21] if len(master.rows[master_row_idx]) > 21 else ''
-            if v_col and is_valid_concept(v_col):
-                stock['concept'] = v_col
+            if not format_only:
+                llm_keyword_count += 1
+                extract_and_set_keywords(master, master_row_idx, stock, date, concept_strength, first_limit_times, jiuyan_stocks, keywords=keywords, precomputed=True, existing_b=existing_b, preserve_b=kw_fallback)
+                v_col = master.rows[master_row_idx][21] if len(master.rows[master_row_idx]) > 21 else ''
+                if v_col and is_valid_concept(v_col):
+                    stock['concept'] = v_col
 
     print(f'   LLM 比较 {llm_compare_count} 只，关键词提取 {llm_keyword_count} 只', flush=True)
+    if MASTER_CONFLICTS:
+        print(f'   ⚠️ 代码/名称不一致 {len(MASTER_CONFLICTS)} 例（单行=改名照常更新；多行=按名称匹配）', flush=True)
+        for c in MASTER_CONFLICTS[:5]:
+            print(f"      {c['code']} revised={c['revised']} master={c['master']} row={c['row']}", flush=True)
 
 
 # ─── pub.csv 生成 ────────────────────────────────────────
@@ -995,6 +1250,9 @@ def main():
         print('② panzh → revised（jiuyan LLM 精简）...', flush=True)
         revised = build_revised(panzh_data, jiuyan)
         print(f'   {len(revised)} 只', flush=True)
+        # revised 先落盘：即使后续比较/关键词步骤失败，也保留当日精简结果
+        r2_put(f'yd_reason/revised/{DATE}_yd_reason_today_revised.csv',
+               serialize_revised(revised))
 
         print('③ 加载 master yd_reason.csv...', flush=True)
         master_data = r2_get('yd_reason/yd_reason.csv') or b''
@@ -1010,8 +1268,6 @@ def main():
         pub_csv = generate_pub_csv(master)
 
         print('⑥ 上传 R2...', flush=True)
-        r2_put(f'yd_reason/revised/{DATE}_yd_reason_today_revised.csv',
-               serialize_revised(revised))
         r2_put('yd_reason/yd_reason.csv', master.serialize())
         ab_csv = master.serialize([0, 1])  # A/B 两列
         r2_put(f'yd_reason/{DATE}_yd_reason.csv', ab_csv)
@@ -1019,25 +1275,35 @@ def main():
         r2_put(f'yd_reason/{DATE}_yd_reason_pub.csv', pub_csv)
 
         print('⑦ Purge CDN...', flush=True)
-        purge_cdn([
-            f'{CDN_BASE}/yd_reason/yd_reason.csv',
-            f'{CDN_BASE}/boards/boards.txt',
-            f'{CDN_BASE}/boards/match.txt',
-            f'{CDN_BASE}/boards/conceptmatch.txt',
-        ])
+        if DRY_RUN:
+            print('  🧪 [dry-run] 跳过 CDN purge', flush=True)
+        else:
+            purge_cdn([
+                f'{CDN_BASE}/yd_reason/yd_reason.csv',
+                f'{CDN_BASE}/boards/boards.txt',
+                f'{CDN_BASE}/boards/match.txt',
+                f'{CDN_BASE}/boards/conceptmatch.txt',
+            ])
 
         elapsed = time.time() - start_time
-        summary = f'日期: {DATE}\n涨停股数: {len(revised)}\njiuyan: {len(jiuyan)} 只\n耗时: {elapsed:.0f}秒\n状态: 成功'
-        send_email(f'[盘后精修] {DATE} 完成', summary)
-        send_wecom(f'### 盘后精修 {DATE} 完成\n> 涨停股数: {len(revised)}\n> jiuyan: {len(jiuyan)} 只\n> 耗时: {elapsed:.0f}秒\n> [查看 yd_reason.csv]({CDN_BASE}/yd_reason/yd_reason.csv)')
+        stats = llm_stats_summary()
+        print(f'   {stats}', flush=True)
+        summary = f'日期: {DATE}\n涨停股数: {len(revised)}\njiuyan: {len(jiuyan)} 只\n耗时: {elapsed:.0f}秒\n{stats}\n状态: 成功'
+        if DRY_RUN:
+            print('  🧪 [dry-run] 跳过邮件/企业微信通知', flush=True)
+        else:
+            send_email(f'[盘后精修] {DATE} 完成', summary)
+            send_wecom(f'### 盘后精修 {DATE} 完成\n> 涨停股数: {len(revised)}\n> jiuyan: {len(jiuyan)} 只\n> 耗时: {elapsed:.0f}秒\n> {stats}\n> [查看 yd_reason.csv]({CDN_BASE}/yd_reason/yd_reason.csv)')
 
         print(f'[盘后精修 v2] 完成 ✅ ({elapsed:.0f}s)', flush=True)
 
     except Exception as e:
         elapsed = time.time() - start_time
         print(f'[盘后精修] 失败: {e}', flush=True)
-        send_email(f'[盘后精修] {DATE} 失败', f'错误: {e}\n耗时: {elapsed:.0f}秒\n\n完整日志请查看运行记录。')
-        send_wecom(f'### 盘后精修 {DATE} 失败\n> 错误: {e}\n> 耗时: {elapsed:.0f}秒\n> [查看 yd_reason.csv]({CDN_BASE}/yd_reason/yd_reason.csv)')
+        print(f'   {llm_stats_summary()}', flush=True)
+        if not DRY_RUN:
+            send_email(f'[盘后精修] {DATE} 失败', f'错误: {e}\n耗时: {elapsed:.0f}秒\n\n完整日志请查看运行记录。')
+            send_wecom(f'### 盘后精修 {DATE} 失败\n> 错误: {e}\n> 耗时: {elapsed:.0f}秒\n> [查看 yd_reason.csv]({CDN_BASE}/yd_reason/yd_reason.csv)')
         raise
 
 

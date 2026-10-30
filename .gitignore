@@ -1,1 +1,5 @@
 scripts/secrets.local.json
+backup/
+out/
+__pycache__/
+*.pyc
