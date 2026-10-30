@@ -903,7 +903,7 @@ def fallback_keywords(reason, concept, max_kw=5):
     hits = []
     for e in get_conceptmatch():
         kw = (e.get('keyword') or '').strip()
-        if not kw or kw == concept:
+        if not kw or kw == concept or is_banned_keyword(kw):
             continue
         if kw in text:
             hits.append(kw)
@@ -913,7 +913,7 @@ def fallback_keywords(reason, concept, max_kw=5):
                 hits.append(kw)
                 break
     for b in get_boards_list_set():
-        if b and b != concept and b in text:
+        if b and b != concept and not is_banned_keyword(b) and b in text:
             hits.append(b)
     out = []
     for kw in sorted(set(hits), key=len, reverse=True):
@@ -970,12 +970,23 @@ def add_new_stock(master, stock, date):
     return master.append_row(cells)
 
 
-_WEAK_KEYWORDS = {'公告', '其他', 'ST板块', 'ST', '业绩'}
+_WEAK_KEYWORDS = {'其他', '其它', 'ST板块', 'ST'}
+
+# 用户口径：公告可以作为关键词；“其他 / ST板块”不作为关键词
+_BANNED_KEYWORDS = {'其他', '其它', 'ST板块'}
 
 
 def is_weak_keyword(kw):
     """信息量过低的关键词：单独作为 B 列没有区分度。"""
     return (kw or '').strip() in _WEAK_KEYWORDS
+
+
+def is_banned_keyword(kw):
+    return (kw or '').strip() in _BANNED_KEYWORDS
+
+
+def strip_banned_keywords(keywords):
+    return [k for k in keywords if k and not is_banned_keyword(k)]
 
 
 def extract_and_set_keywords(master, row_idx, stock, date, concept_strength, first_limit_times, jiuyan_stocks, keywords=None, precomputed=False, existing_b='', preserve_b=False):
@@ -993,14 +1004,14 @@ def extract_and_set_keywords(master, row_idx, stock, date, concept_strength, fir
         keywords = fallback_keywords(reason, (stock.get('concept') or '').strip())
         print(f"  ⚠️ 关键词提取失败，规则回退 {stock.get('name', '')}: {'+'.join(keywords) or '(空)'}", flush=True)
 
-    # 关键词语义清洗（去引号/标点/超长）
+    # 关键词语义清洗（去引号/标点/超长），并剔除“其他/ST板块”这类无效词
     keywords = [clean_keyword_token(k) for k in (keywords or [])]
-    keywords = [k for k in keywords if k]
+    keywords = strip_banned_keywords([k for k in keywords if k])
 
     # 盘后精修概念作为第一个关键词：先剔除 LLM 提取中与 concept 相同/同义/变体的词，
     # 再固定把 concept 放第一位（V 列概念 = 盘后概念，与 revised.csv 一致）
     concept = (stock.get('concept') or '').strip()
-    if concept and is_valid_concept(concept):
+    if concept and is_valid_concept(concept) and not is_banned_keyword(concept):
         keywords = [k for k in keywords if not _is_same_concept(k, concept)]
         keywords = [concept] + keywords
     keywords = list(dict.fromkeys(keywords))
