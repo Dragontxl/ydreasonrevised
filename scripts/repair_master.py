@@ -186,7 +186,8 @@ def main():
         if not b and r[2].strip():
             concept = r[21].strip() if len(r) > 21 else ''
             kws = rev.fallback_keywords(r[2], concept) if not args.no_vocab else []
-            kws = rev.strip_banned_keywords([rev.clean_keyword_token(k) for k in kws])
+            kws = rev.strip_banned_keywords([rev.clean_keyword_token(k) for k in kws
+                                             if k and not rev.is_noise_keyword(k)])
             if concept and rev.is_valid_concept(concept) and not rev.is_banned_keyword(concept):
                 kws = [k for k in kws if not rev._is_same_concept(k, concept)]
                 kws = [concept] + kws

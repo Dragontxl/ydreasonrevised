@@ -7,6 +7,8 @@
   R2_SECRET_ACCESS_KEY   R2 S3 Secret Key
   AGNES_API_KEY          LLM 主密钥
   AGNES_API_KEY_BACKUP   LLM 备用密钥
+  NVIDIA_API_KEY         LLM 备用提供方（Nemotron-3.5-Bolt-E4B），agnes 限流时自动切换
+  NVIDIA_API_KEY_BACKUP  备用提供方的第二个 key（可选）
   CF_ZONE_ID             Cloudflare Zone ID (purge 需要)
   CF_API_TOKEN           Cloudflare API Token (purge 需要)
   CDN_BASE               CDN 基础 URL (默认 https://ashare.ldragon.xyz)
@@ -40,6 +42,14 @@ API_KEYS = [k for k in [
     os.environ.get('AGNES_API_KEY_3'),
     os.environ.get('AGNES_API_KEY_4'),
     os.environ.get('AGNES_API_KEY_5'),
+] if k]
+
+# 备用提供方：NVIDIA NIM（Nemotron-3.5-Bolt-E4B）。agnes 限流/故障时自动切过去。
+NVIDIA_URL = os.environ.get('NVIDIA_LLM_URL', 'https://integrate.api.nvidia.com/v1/chat/completions')
+NVIDIA_MODEL = os.environ.get('NVIDIA_LLM_MODEL', 'nvidia/nemotron-3.5-bolt-e4b')
+NVIDIA_KEYS = [k for k in [
+    os.environ.get('NVIDIA_API_KEY'),
+    os.environ.get('NVIDIA_API_KEY_BACKUP'),
 ] if k]
 CDN_BASE = os.environ.get('CDN_BASE', 'https://ashare.ldragon.xyz')
 DRY_RUN = '--dry-run' in sys.argv
@@ -149,17 +159,26 @@ def send_wecom(text):
         print(f'  ⚠️ 企业微信发送异常: {e}')
 
 
-# ─── LLM 客户端（多 key 并行槽 + 失败重试/轮询其它 key） ──
-
-_LLM_MAX_ATTEMPTS = 3
+# ─── LLM 客户端（多提供方 × 多 key 并行槽，失败自动切换） ──
+# agnes 为主、nvidia(Nemotron-3.5-Bolt-E4B) 为备：
+#  - 每个 slot 同时只跑 1 个任务（并发上限 = slot 数）
+#  - 429 → 该提供方整体冷却，立刻改用另一家，不把重试次数浪费在限流上
+#  - 401/403 → 该 key 停用（长时间冷却），其余 slot 继续
+_LLM_MAX_ATTEMPTS = 6
+_PROVIDER_COOLDOWN = 30.0     # 429 后该提供方冷却秒数
+_KEY_DISABLE_COOLDOWN = 600.0  # 401/403 后单个 key 停用秒数
 
 LLM_STATS = {'ok': 0, '429': 0, 'timeout': 0, 'error': 0}
+LLM_PROVIDER_STATS = {}
 _llm_stats_lock = threading.Lock()
 
 
-def _bump_stat(kind):
+def _bump_stat(kind, provider=None):
     with _llm_stats_lock:
         LLM_STATS[kind] = LLM_STATS.get(kind, 0) + 1
+        if provider:
+            st = LLM_PROVIDER_STATS.setdefault(provider, {'ok': 0, '429': 0, 'timeout': 0, 'error': 0})
+            st[kind] = st.get(kind, 0) + 1
 
 
 def llm_stats_summary():
@@ -167,82 +186,140 @@ def llm_stats_summary():
     if not total:
         return 'LLM: 未调用'
     fail = total - LLM_STATS.get('ok', 0)
-    return (f"LLM: 成功 {LLM_STATS.get('ok', 0)}/{total}，失败 {fail} "
+    text = (f"LLM: 成功 {LLM_STATS.get('ok', 0)}/{total}，失败 {fail} "
             f"(429={LLM_STATS.get('429', 0)}, timeout={LLM_STATS.get('timeout', 0)}, "
             f"error={LLM_STATS.get('error', 0)})")
-
-_key_free = {}
-_key_free_lock = threading.Lock()
-_key_rotate = 0
-
-
-def _init_key_slots():
-    global _key_free
-    with _key_free_lock:
-        if set(_key_free) != set(API_KEYS):
-            _key_free = {k: True for k in API_KEYS}
+    detail = []
+    for name, st in LLM_PROVIDER_STATS.items():
+        t = sum(st.values())
+        detail.append(f"{name} {st.get('ok', 0)}/{t}"
+                      f"(429={st.get('429', 0)},to={st.get('timeout', 0)},err={st.get('error', 0)})")
+    if len(detail) > 1:
+        text += ' | ' + ' | '.join(detail)
+    return text
 
 
-def _acquire_key():
-    if not API_KEYS:
+def _build_llm_slots():
+    slots = []
+    for k in API_KEYS:
+        slots.append({'provider': 'agnes', 'url': AGNES_URL, 'model': AGNES_MODEL,
+                      'key': k, 'busy': False, 'disabled_until': 0.0})
+    for k in NVIDIA_KEYS:
+        slots.append({'provider': 'nvidia', 'url': NVIDIA_URL, 'model': NVIDIA_MODEL,
+                      'key': k, 'busy': False, 'disabled_until': 0.0})
+    return slots
+
+
+_LLM_SLOTS = _build_llm_slots()
+_llm_lock = threading.Lock()
+_llm_rotate = 0
+
+
+def llm_slot_count():
+    return len(_LLM_SLOTS)
+
+
+def _acquire_slot():
+    """轮询取一个空闲且未冷却的 slot；全忙/全冷却时等到最早可用的那个。"""
+    if not _LLM_SLOTS:
         return None
-    _init_key_slots()
-    global _key_rotate
+    global _llm_rotate
     while True:
-        with _key_free_lock:
-            keys = list(_key_free.keys())
-            start = _key_rotate % len(keys)
-            _key_rotate += 1
-            for i in range(len(keys)):
-                k = keys[(start + i) % len(keys)]
-                if _key_free[k]:
-                    _key_free[k] = False
-                    return k
-        time.sleep(0.05)
+        now = time.time()
+        with _llm_lock:
+            n = len(_LLM_SLOTS)
+            start = _llm_rotate % n
+            _llm_rotate += 1
+            for i in range(n):
+                s = _LLM_SLOTS[(start + i) % n]
+                if s['busy'] or s['disabled_until'] > now:
+                    continue
+                s['busy'] = True
+                return s
+            waits = [s['disabled_until'] - now for s in _LLM_SLOTS if not s['busy']]
+            wait = min(waits) if waits else 0.05
+        time.sleep(min(max(wait, 0.05), 5.0))
 
 
-def _release_key(k):
-    with _key_free_lock:
-        _key_free[k] = True
+def _release_slot(s):
+    with _llm_lock:
+        s['busy'] = False
 
 
-def call_llm(prompt, timeout=20):
-    """每个 key 同一时刻只跑 1 个任务；失败自动换其它 key 重试（最多 _LLM_MAX_ATTEMPTS 次）。"""
-    if not API_KEYS:
+def _cooldown_provider(provider, seconds):
+    until = time.time() + seconds
+    with _llm_lock:
+        for s in _LLM_SLOTS:
+            if s['provider'] == provider:
+                s['disabled_until'] = max(s['disabled_until'], until)
+
+
+def _disable_slot(s, seconds):
+    until = time.time() + seconds
+    with _llm_lock:
+        s['disabled_until'] = max(s['disabled_until'], until)
+
+
+def call_llm(prompt, timeout=20, max_tokens=300, temperature=0.3, prompt_by_provider=None):
+    """多提供方 call：agnes 失败自动切 nvidia；每家一次 429 就冷却，避免空转。
+
+    prompt_by_provider: {提供方名: 专用 prompt}，用于给小模型换更简单的指令
+    （Nemotron 面对长概念表会过度匹配，改用自由提炼 prompt）。
+    """
+    if not _LLM_SLOTS:
         _bump_stat('error')
         return None
     last_status = ''
     for attempt in range(_LLM_MAX_ATTEMPTS):
-        key = _acquire_key()
-        key_tail = (key or '')[-6:]
+        s = _acquire_slot()
+        if s is None:
+            break
+        provider = s['provider']
+        tail = (s['key'] or '')[-6:]
+        text = (prompt_by_provider or {}).get(provider) or prompt
         try:
-            r = requests.post(AGNES_URL,
-                headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'},
-                json={'model': AGNES_MODEL, 'messages': [{'role': 'user', 'content': prompt}],
-                      'max_tokens': 300, 'temperature': 0.3},
+            r = requests.post(s['url'],
+                headers={'Authorization': f'Bearer {s["key"]}', 'Content-Type': 'application/json'},
+                json={'model': s['model'], 'messages': [{'role': 'user', 'content': text}],
+                      'max_tokens': max_tokens, 'temperature': temperature},
                 timeout=timeout)
             if r.status_code == 200:
-                _bump_stat('ok')
-                return r.json()['choices'][0]['message']['content'].strip()
+                try:
+                    content = (r.json()['choices'][0]['message']['content'] or '').strip()
+                except Exception:
+                    content = ''
+                if content:
+                    _bump_stat('ok', provider)
+                    return content
+                _bump_stat('error', provider)
+                print(f'  ⚠️ LLM 空响应 ({provider}, key=…{tail})', flush=True)
+                continue
             last_status = str(r.status_code)
             if r.status_code == 429:
-                _bump_stat('429')
-                print(f'  ⚠️ LLM 429 (key=…{key_tail}, 第 {attempt + 1}/{_LLM_MAX_ATTEMPTS} 次)', flush=True)
-                time.sleep(min(2 ** attempt, 8))
+                _bump_stat('429', provider)
+                _cooldown_provider(provider, _PROVIDER_COOLDOWN)
+                print(f'  ⚠️ LLM 429 ({provider} 进入 {_PROVIDER_COOLDOWN:.0f}s 冷却，'
+                      f'第 {attempt + 1}/{_LLM_MAX_ATTEMPTS} 次)', flush=True)
             elif r.status_code in (401, 403):
-                _bump_stat('error')
-                print(f'  ⚠️ LLM {r.status_code} (key=…{key_tail} 无效/无权限)', flush=True)
+                _bump_stat('error', provider)
+                _disable_slot(s, _KEY_DISABLE_COOLDOWN)
+                print(f'  ⚠️ LLM {r.status_code} ({provider}, key=…{tail} 无效/无权限)', flush=True)
             else:
-                _bump_stat('error')
-                print(f'  ⚠️ LLM HTTP {r.status_code} (key=…{key_tail})', flush=True)
+                _bump_stat('error', provider)
+                print(f'  ⚠️ LLM HTTP {r.status_code} ({provider}, key=…{tail})', flush=True)
+                # NVIDIA 偶发 404（函数实例短暂摘除）/ 5xx：短暂冷却后重试，别密集打
+                if r.status_code == 404 or r.status_code >= 500:
+                    _cooldown_provider(provider, 8.0)
+                time.sleep(min(2 ** attempt, 8))
         except requests.exceptions.Timeout:
-            _bump_stat('timeout')
-            print(f'  ⚠️ LLM 超时 (key=…{key_tail}, 第 {attempt + 1}/{_LLM_MAX_ATTEMPTS} 次)', flush=True)
+            _bump_stat('timeout', provider)
+            _disable_slot(s, _PROVIDER_COOLDOWN)
+            print(f'  ⚠️ LLM 超时 ({provider}, key=…{tail}, 第 {attempt + 1}/{_LLM_MAX_ATTEMPTS} 次)', flush=True)
         except Exception as e:
-            _bump_stat('error')
-            print(f'  ⚠️ LLM 异常: {type(e).__name__}: {e}', flush=True)
+            _bump_stat('error', provider)
+            print(f'  ⚠️ LLM 异常 ({provider}): {type(e).__name__}: {e}', flush=True)
         finally:
-            _release_key(key)
+            _release_slot(s)
     print(f'  ❌ LLM 调用失败（最后状态 {last_status or "n/a"}）', flush=True)
     return None
 
@@ -626,7 +703,7 @@ def build_revised(panzh_data, jiuyan_stocks):
         tasks.append((code, name, concept, reason, boards, code_key, jiuyan_stocks.get(code_key)))
     print(f'   共 {total} 只股票待处理', flush=True)
 
-    workers = min(5, len(API_KEYS)) if API_KEYS else 5
+    workers = min(5, llm_slot_count()) if llm_slot_count() else 5
     if workers > 1 and len(tasks) > 1:
         with ThreadPoolExecutor(max_workers=workers) as ex:
             results = list(ex.map(_build_revised_one, tasks))
@@ -923,6 +1000,18 @@ def fallback_keywords(reason, concept, max_kw=5):
     return out[:max_kw]
 
 
+def build_free_keyword_prompt(reason):
+    """给小模型的简化 prompt：不给概念表。
+
+    Nemotron-3.5-Bolt-E4B 这类小模型面对 30+ 条概念表会“过度匹配”
+    （把“控股股东转让股份”匹配成“大金融券商”），自由提炼反而更准。
+    """
+    return ("从这段涨停原因中提炼 1-4 个简短概念关键词（中文，2-6 字，"
+            "不带“板块/概念/股”字样，不要描述性短语）。\n"
+            "只输出 JSON 数组，如[\"算力\",\"PCB\"]。\n"
+            f"原因：{reason}")
+
+
 def extract_keywords_enhanced(reason, date, is_shouban_flag, concept_strength, first_limit_time, jiuyan_stocks):
     entries = get_conceptmatch()
     filtered = filter_conceptmatch_by_reason(reason, entries)
@@ -942,7 +1031,7 @@ def extract_keywords_enhanced(reason, date, is_shouban_flag, concept_strength, f
         reason, date, is_shouban_flag, concept_strength,
         first_limit_time, conceptmatch_lines, new_concept_note
     )
-    result = call_llm(prompt)
+    result = call_llm(prompt, prompt_by_provider={'nvidia': build_free_keyword_prompt(reason)})
     if result is None:
         return None                     # 调用失败（与“确实没有关键词”区分）
     try:
@@ -953,7 +1042,7 @@ def extract_keywords_enhanced(reason, date, is_shouban_flag, concept_strength, f
     if not isinstance(data, list):
         return None
     cleaned = [clean_keyword_token(k) for k in data]
-    cleaned = [k for k in cleaned if k]
+    cleaned = [k for k in cleaned if k and not is_noise_keyword(k)]
     cleaned = list(dict.fromkeys(cleaned))
     return merge_prefix_keywords(cleaned)
 
@@ -974,6 +1063,21 @@ _WEAK_KEYWORDS = {'其他', '其它', 'ST板块', 'ST'}
 
 # 用户口径：公告可以作为关键词；“其他 / ST板块”不作为关键词
 _BANNED_KEYWORDS = {'其他', '其它', 'ST板块'}
+
+# 描述性短语/泛词：不是概念，作为 B 列关键词没有区分度（主要拦小模型的输出）
+_NOISE_KEYWORDS = {
+    '技术领先', '国际先进', '国内领先', '全球领先', '行业领先', '首家', '控股', '转让',
+    '科技创新', '基础设备', '全产业链', '核心竞争力', '行业龙头', '市场份额', '业绩增长',
+    '净利润', '股权转让', '实控人', '债权人', '技术', '设计', '分派', '折扣', '特许',
+    '增资', '件', '业务', '产品', '公司', '行业', '先进', '领先', '设计能力', '能力', '优势', '龙头',
+}
+
+
+def is_noise_keyword(kw):
+    kw = (kw or '').strip()
+    if len(kw) < 2:          # 单字（如“件”“技”）没有区分度
+        return True
+    return kw in _NOISE_KEYWORDS
 
 
 def is_weak_keyword(kw):
@@ -1006,7 +1110,7 @@ def extract_and_set_keywords(master, row_idx, stock, date, concept_strength, fir
 
     # 关键词语义清洗（去引号/标点/超长），并剔除“其他/ST板块”这类无效词
     keywords = [clean_keyword_token(k) for k in (keywords or [])]
-    keywords = strip_banned_keywords([k for k in keywords if k])
+    keywords = strip_banned_keywords([k for k in keywords if k and not is_noise_keyword(k)])
 
     # 盘后精修概念作为第一个关键词：先剔除 LLM 提取中与 concept 相同/同义/变体的词，
     # 再固定把 concept 放第一位（V 列概念 = 盘后概念，与 revised.csv 一致）
@@ -1132,7 +1236,7 @@ def compare_and_update(master, revised_stocks, date, concept_strength, first_lim
     print(f'   共 {total} 只股票待比较', flush=True)
 
     args = [(s, master, date, concept_strength, first_limit_times, jiuyan_stocks) for s in revised_stocks]
-    workers = min(5, len(API_KEYS)) if API_KEYS else 5
+    workers = min(5, llm_slot_count()) if llm_slot_count() else 5
     if workers > 1 and len(args) > 1:
         with ThreadPoolExecutor(max_workers=workers) as ex:
             plans = list(ex.map(_plan_stock, args))
