@@ -44,9 +44,11 @@ API_KEYS = [k for k in [
     os.environ.get('AGNES_API_KEY_5'),
 ] if k]
 
-# 备用提供方：NVIDIA NIM（Nemotron-3.5-Bolt-E4B）。agnes 限流/故障时自动切过去。
+# 备用提供方：NVIDIA NIM（Nemotron-3.5-Super-VL-120B）。agnes 限流/故障时自动切过去。
+# 注意：它是推理模型，输出前会先烧 400-900 个推理 token，max_tokens 必须 ≥1200，
+# 且延迟 ~3s/次（比 4B 的 1s 慢），按提供方区分 max_tokens（见 _build_llm_slots）。
 NVIDIA_URL = os.environ.get('NVIDIA_LLM_URL', 'https://integrate.api.nvidia.com/v1/chat/completions')
-NVIDIA_MODEL = os.environ.get('NVIDIA_LLM_MODEL', 'nvidia/nemotron-3.5-bolt-e4b')
+NVIDIA_MODEL = os.environ.get('NVIDIA_LLM_MODEL', 'nvidia/nemotron-3.5-super-vl-120b-a12b')
 NVIDIA_KEYS = [k for k in [
     os.environ.get('NVIDIA_API_KEY'),
     os.environ.get('NVIDIA_API_KEY_BACKUP'),
@@ -200,13 +202,20 @@ def llm_stats_summary():
 
 
 def _build_llm_slots():
+    # agnes flash：输出就一个 JSON 数组，300 token 足够
+    # nvidia 120B 推理模型：reasoning_tokens 不可预测（实测 150-1300），
+    # 给到 4096 保证绝大多数情况不被截断；短 prompt 时延迟 ~2-6s
+    agnes_max_tokens = 300
+    nvidia_max_tokens = 4096
     slots = []
     for k in API_KEYS:
         slots.append({'provider': 'agnes', 'url': AGNES_URL, 'model': AGNES_MODEL,
-                      'key': k, 'busy': False, 'disabled_until': 0.0})
+                      'key': k, 'busy': False, 'disabled_until': 0.0,
+                      'max_tokens': agnes_max_tokens})
     for k in NVIDIA_KEYS:
         slots.append({'provider': 'nvidia', 'url': NVIDIA_URL, 'model': NVIDIA_MODEL,
-                      'key': k, 'busy': False, 'disabled_until': 0.0})
+                      'key': k, 'busy': False, 'disabled_until': 0.0,
+                      'max_tokens': nvidia_max_tokens})
     return slots
 
 
@@ -260,11 +269,15 @@ def _disable_slot(s, seconds):
         s['disabled_until'] = max(s['disabled_until'], until)
 
 
-def call_llm(prompt, timeout=20, max_tokens=300, temperature=0.3, prompt_by_provider=None):
+def call_llm(prompt, timeout=120, temperature=0.3, prompt_by_provider=None):
     """多提供方 call：agnes 失败自动切 nvidia；每家一次 429 就冷却，避免空转。
 
-    prompt_by_provider: {提供方名: 专用 prompt}，用于给小模型换更简单的指令
-    （Nemotron 面对长概念表会过度匹配，改用自由提炼 prompt）。
+    - max_tokens 按 slot（提供方）取（见 _build_llm_slots）：nvidia 120B 是推理模型，
+      先烧推理 token 再出答案，额度给小了（如 300）内容会为空；给到 1200+ 稳定。
+    - **content 为空视为该次失败**（推理模型 max_tokens 截断的表象），
+      自动换下一个 slot/重试，不返回空串。
+    - prompt_by_provider: {提供方名: 专用 prompt}，可按模型换指令。
+    - timeout 默认 60s：NVIDIA 120B 单次 ~3-10s，留足余量。
     """
     if not _LLM_SLOTS:
         _bump_stat('error')
@@ -281,7 +294,7 @@ def call_llm(prompt, timeout=20, max_tokens=300, temperature=0.3, prompt_by_prov
             r = requests.post(s['url'],
                 headers={'Authorization': f'Bearer {s["key"]}', 'Content-Type': 'application/json'},
                 json={'model': s['model'], 'messages': [{'role': 'user', 'content': text}],
-                      'max_tokens': max_tokens, 'temperature': temperature},
+                      'max_tokens': s.get('max_tokens', 300), 'temperature': temperature},
                 timeout=timeout)
             if r.status_code == 200:
                 try:
@@ -291,8 +304,11 @@ def call_llm(prompt, timeout=20, max_tokens=300, temperature=0.3, prompt_by_prov
                 if content:
                     _bump_stat('ok', provider)
                     return content
+                # 空响应：推理模型 max_tokens 被推理 token 吃光的典型表象 → 重试
                 _bump_stat('error', provider)
-                print(f'  ⚠️ LLM 空响应 ({provider}, key=…{tail})', flush=True)
+                print(f'  ⚠️ LLM 空响应 ({provider}, key=…{tail}, 第 {attempt + 1}/{_LLM_MAX_ATTEMPTS} 次)', flush=True)
+                _cooldown_provider(provider, min(5.0, _PROVIDER_COOLDOWN))
+                time.sleep(min(2 ** attempt, 8))
                 continue
             last_status = str(r.status_code)
             if r.status_code == 429:
@@ -1000,18 +1016,6 @@ def fallback_keywords(reason, concept, max_kw=5):
     return out[:max_kw]
 
 
-def build_free_keyword_prompt(reason):
-    """给小模型的简化 prompt：不给概念表。
-
-    Nemotron-3.5-Bolt-E4B 这类小模型面对 30+ 条概念表会“过度匹配”
-    （把“控股股东转让股份”匹配成“大金融券商”），自由提炼反而更准。
-    """
-    return ("从这段涨停原因中提炼 1-4 个简短概念关键词（中文，2-6 字，"
-            "不带“板块/概念/股”字样，不要描述性短语）。\n"
-            "只输出 JSON 数组，如[\"算力\",\"PCB\"]。\n"
-            f"原因：{reason}")
-
-
 def extract_keywords_enhanced(reason, date, is_shouban_flag, concept_strength, first_limit_time, jiuyan_stocks):
     entries = get_conceptmatch()
     filtered = filter_conceptmatch_by_reason(reason, entries)
@@ -1027,11 +1031,13 @@ def extract_keywords_enhanced(reason, date, is_shouban_flag, concept_strength, f
         names = '、'.join(c['name'] for c in new_concepts)
         new_concept_note = f'\n当日强势新概念（不在概念匹配表中）：{names}'
 
+    # 同一份带概念表 prompt 给所有提供方：120B 级推理模型对概念表不会过度匹配，
+    # 反而能输出规范概念名（小模型时代才需要按模型换 prompt）
     prompt = build_enhanced_keyword_prompt(
         reason, date, is_shouban_flag, concept_strength,
         first_limit_time, conceptmatch_lines, new_concept_note
     )
-    result = call_llm(prompt, prompt_by_provider={'nvidia': build_free_keyword_prompt(reason)})
+    result = call_llm(prompt)
     if result is None:
         return None                     # 调用失败（与“确实没有关键词”区分）
     try:
