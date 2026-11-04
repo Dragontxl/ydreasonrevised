@@ -73,46 +73,6 @@ jobs:
               sys.exit(1)
           "
       
-      # ─── 检查 jiuyan xlsx 是否存在 ──────────────────────
-      - name: Check jiuyan xlsx
-        if: ${{ inputs.force != 'true' }}
-        env:
-          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_S3_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_S3_SECRET_ACCESS_KEY }}
-        run: |
-          echo "=== 检查 jiuyan xlsx ==="
-          python3 -c "
-          import boto3, os, sys, datetime
-      
-          s3 = boto3.client('s3',
-              endpoint_url=f'https://{os.environ[\"R2_ACCOUNT_ID\"]}.r2.cloudflarestorage.com',
-              aws_access_key_id=os.environ['R2_ACCESS_KEY_ID'],
-              aws_secret_access_key=os.environ['R2_SECRET_ACCESS_KEY'])
-      
-          now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
-          date = now.strftime('%Y-%m-%d')
-          key = f'yd_reason/yd_jiuyan/{date}_yd_jiuyan.xlsx'
-      
-          try:
-              s3.head_object(Bucket='ashare', Key=key)
-              print(f'✅ R2 已有 {key}')
-          except:
-              print(f'❌ R2 无 {key}')
-              print(f'   请先手动上传: python scripts/upload_jiuyan.py <xlsx路径>')
-              # 企业微信告警：jiuyan 缺失会导致 revise 不运行（此前会静默失败）
-              try:
-                  import requests
-                  requests.post(
-                      'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=REDACTED_WECOM_KEY',
-                      json={'msgtype': 'text', 'text': {'content': f'【盘后精修】{date} 中止：R2 缺少 {key}，采集端未生成/上传 jiuyan，revise 未运行'}},
-                      timeout=15)
-                  print('已发企业微信告警')
-              except Exception as e:
-                  print('告警发送失败:', e)
-              sys.exit(1)
-          "
-      
       # ─── 运行盘后精修 ────────────────────────────────────
       - name: Run revise
         env:
