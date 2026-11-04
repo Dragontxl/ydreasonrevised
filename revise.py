@@ -595,6 +595,10 @@ def main():
         else:
             purge_cdn([
                 f'{CDN_BASE}/yd_reason/yd_reason.csv',
+                # 当日三个产物：首次是 MISS，但同日重跑(force)时会被 4h 缓存挡住，必须一并 purge
+                f'{CDN_BASE}/yd_reason/{DATE}_yd_reason.csv',
+                f'{CDN_BASE}/yd_reason/{DATE8}_yd_reason.csv',
+                f'{CDN_BASE}/yd_reason/{DATE}_yd_reason_pub.csv',
                 f'{CDN_BASE}/boards/boards.txt',
                 f'{CDN_BASE}/boards/match.txt',
                 f'{CDN_BASE}/boards/conceptmatch.txt',
