@@ -336,7 +336,7 @@ class MasterState:
 def add_new_stock(master, stock, date, b_value):
     """新增一只股票到 master：A/C/D/B + stock_code，V 列随后由 extract_v_from_b 写入。"""
     code_key = stock['code'].split('.')[0].zfill(6)
-    cells = [''] * 30
+    cells = [''] * len(master.header) if master.header else [''] * 32
     cells[0] = stock['name']
     cells[1] = b_value
     cells[2] = format_numbered_reason(stock['reason'])
@@ -346,25 +346,87 @@ def add_new_stock(master, stock, date, b_value):
 
 
 def is_b_empty(b_value):
-    """B 列为空：空白，或只含 +/空格（'+'/'+' 视为空）。"""
-    s = (b_value or '').strip()
-    return s in ('', '+')
+    """B 列为空：空白，或只含 +/＋/空格（'+', '++', '＋' 视为空）。"""
+    s = (b_value or '').replace('＋', '+').strip()
+    if not s:
+        return True
+    return set(s) == {'+'}
 
 
-def extract_v_from_b(b_value):
-    """从 B 列提取 boards.txt 最长前缀，最多 5 个，返回 [v1, v2, ...]。"""
-    kws = [k.strip() for k in (b_value or '').split('+') if k.strip()]
+def extract_v_from_b(b_value, concept=''):
+    """从 B 列提取概念关键词，写入 V1-V5。
+
+    - 按 +/＋ 拆分
+    - 每段优先取 boards.txt 最长前缀；匹配到前缀的写入该前缀
+    - 段以 boards 词开头但更长 → 截断成该前缀（保留 V 列的"标签"语义）
+    - 段内含 boards 词（不论长短）→ 提取该词
+    - 无 + 分隔的长句 → 在整个段内扫描 boards 词（长词优先）
+    - 去重；兜底用 panzh concept 列；最多 5 个
+    - 绝不写入整句原文
+    """
+    if not b_value:
+        return []
     boards_set = get_boards_list_set()
+    if not boards_set:
+        return []
+
+    # 最长在前的 boards 列表（用于段内扫描/前缀匹配结果稳定）
+    boards_by_len = sorted(boards_set, key=len, reverse=True)
+
     out = []
-    for kw in kws:
-        best = ''
-        for board in boards_set:
-            if board and kw.startswith(board) and len(board) > len(best):
-                best = board
-        out.append(best if best else kw)
+    seen = set()
+
+    def _add(kw):
+        kw = kw.strip()
+        if kw and kw not in seen:
+            seen.add(kw)
+            out.append(kw)
+
+    for seg in re.split(r'[+＋]', b_value):
+        seg = seg.strip()
+        if not seg:
+            continue
+        # 段是否以某个 board 开头（最长优先）
+        prefix = ''
+        for b in boards_by_len:
+            if b and seg.startswith(b) and len(b) > len(prefix):
+                prefix = b
+        if prefix:
+            _add(prefix)
+            continue
+        # 段内是否含 boards 词（最长优先，子串匹配）
+        contained = []
+        for b in boards_by_len:
+            if len(b) >= 2 and b in seg:
+                contained.append(b)
+        if contained:
+            for b in contained:
+                _add(b)
+            continue
+        # 段内没有 boards 词且不是板 → 若短且像关键词，写入（避免整句）
+        # 只在段 ≤ 12 字时保留原文，否则跳过
+        if len(seg) <= 12:
+            _add(seg)
+
         if len(out) >= 5:
             break
-    return out
+
+    if len(out) >= 5:
+        return out[:5]
+
+    # 兜底：panzh concept 列
+    if concept:
+        # concept 也可能是迭代板形式，拆 + 逐词
+        best = ''
+        for b in boards_by_len:
+            if b and concept.startswith(b) and len(b) > len(best):
+                best = b
+        if best:
+            _add(best)
+        elif len(concept) <= 12:
+            _add(concept)
+
+    return out[:5]
 
 
 MASTER_CONFLICTS = []
@@ -427,15 +489,15 @@ def _plan_stock(args):
         master_reason = master.rows[master_row_idx][2].strip() if len(master.rows[master_row_idx]) > 2 else ''
         revised_reason = stock['reason'].strip()
         use_revised = decide_update(master_reason, revised_reason, stock['name'], code_key)
-        # 仅格式修复（内容相同、只是缺序号/多引号）时不动 B/V
+        # 仅格式修复（内容相同、只是缺序号/多引号）时不动 C
         format_only = bool(use_revised
                            and normalize_reason_lines(master_reason) == normalize_reason_lines(revised_reason)
                            and not is_numbered(master_reason))
-        if use_revised and not format_only:
-            # master B 空（或只有 +）→ 用 panzh 原因填 B；非空 → 不动
-            existing_b = master.rows[master_row_idx][1].strip() if len(master.rows[master_row_idx]) > 1 else ''
-            if is_b_empty(existing_b):
-                b_value = stock['reason'].strip()
+        # B 列空 → 用 panzh 原因填 B；非空 → 不动
+        # 与 C 更新/格式修复解耦：即使 C 不变、只是格式修复，B 空也要填
+        existing_b = master.rows[master_row_idx][1].strip() if len(master.rows[master_row_idx]) > 1 else ''
+        if is_b_empty(existing_b):
+            b_value = stock['reason'].strip()
 
     return stock, master_row_idx, use_revised, format_only, b_value
 
@@ -455,7 +517,7 @@ def compare_and_update(master, revised_stocks, date):
         if master_row_idx is None:
             new_count += 1
             row_idx = add_new_stock(master, stock, date, b_value or '')
-            v_kws = extract_v_from_b(b_value or '')
+            v_kws = extract_v_from_b(b_value or '', stock.get('concept', ''))
             for ki, v in enumerate(v_kws[:5]):
                 master.set_cell(row_idx, 21 + ki, v)
             continue
@@ -463,18 +525,26 @@ def compare_and_update(master, revised_stocks, date):
         # 已有股票：D 列总是写当日日期
         master.set_cell(master_row_idx, 3, date)
 
-        if not use_revised:
-            continue
-
-        c_updated += 1
-        master.set_cell(master_row_idx, 2, format_numbered_reason(stock['reason'].strip()))
-
-        if b_value and not format_only:
+        # B 列：计划里有值（B 空被填）才写入
+        if b_value:
             b_filled += 1
             master.set_cell(master_row_idx, 1, b_value)
-            v_kws = extract_v_from_b(b_value)
+
+        # C 列：use_revised 时才写（含格式修复）
+        if use_revised:
+            c_updated += 1
+            master.set_cell(master_row_idx, 2, format_numbered_reason(stock['reason'].strip()))
+
+        # V 列：存量也跟随 B 更新（用户要求"存量也要跟着B更新"）
+        # 读取写入后的最终 B 值
+        final_b = master.rows[master_row_idx][1].strip() if len(master.rows[master_row_idx]) > 1 else ''
+        v_kws = extract_v_from_b(final_b, stock.get('concept', ''))
+        if v_kws:
             for ki, v in enumerate(v_kws[:5]):
                 master.set_cell(master_row_idx, 21 + ki, v)
+            # 清掉超出新词个数的旧 V，避免残留
+            for ki in range(len(v_kws), 5):
+                master.set_cell(master_row_idx, 21 + ki, '')
 
     print(f'   新增 {new_count}，C 更新 {c_updated}，B 填充 {b_filled}', flush=True)
     if MASTER_CONFLICTS:
