@@ -524,6 +524,8 @@ def compare_and_update(master, revised_stocks, date):
 
         # 已有股票：D 列总是写当日日期
         master.set_cell(master_row_idx, 3, date)
+        # U 列：存量也同步股票代码（始终为 6 位纯数字，管理员改错也能纠正）
+        master.set_cell(master_row_idx, 20, stock['code'].split('.')[0].zfill(6))
 
         # B 列：计划里有值（B 空被填）才写入
         if b_value:
