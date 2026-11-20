@@ -178,12 +178,12 @@ def strip_wrapping_quotes(s):
 
 
 def format_numbered_reason(reason):
-    """把涨停原因格式化为带序号的多条，拼接进同一个单元格。
+    """把涨停原因格式化为带序号的多条，拼接进同一个单元格（无换行）。
 
     - 先去掉每条原因首尾的引号（含落单的空引号）；
     - 以换行分隔为多条原因，去掉已有编号前缀后按 1、2、3、… 重新编号；
     - 只有一条原因时同样带序号（"1、…"）；
-    - 多条原因用换行拼接，写入 C 列（涨停原因）同一个单元格，csv 会自动加引号包裹。
+    - 多条原因用空格拼接，写入 C 列（涨停原因）同一单元格，不含换行符。
     """
     if not reason:
         return ''
@@ -197,7 +197,7 @@ def format_numbered_reason(reason):
             items.append(core)
     if not items:
         return ''
-    return '\n'.join(f'{i}、{item}' for i, item in enumerate(items, 1))
+    return ' '.join(f'{i}、{item}' for i, item in enumerate(items, 1))
 
 
 _NUM_LINE = re.compile(r'^(\d{1,2})、')
