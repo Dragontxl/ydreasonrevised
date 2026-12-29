@@ -1,6 +1,8 @@
-import urllib.request, json, base64, subprocess, os
+import urllib.request, urllib.error, json, base64, subprocess, os
 
-token = 'REDACTED_GITHUB_TOKEN'
+token = os.environ.get('GITHUB_TOKEN') or os.environ.get('GITHUB_PAT') or ''
+if not token:
+    raise SystemExit('缺少环境变量 GITHUB_TOKEN')
 repo = 'Dragontxl/ydreasonrevised'
 cwd = os.path.dirname(os.path.abspath(__file__))
 

@@ -122,9 +122,12 @@ def send_email(subject, body):
 
 
 # ─── 企业微信 webhook ───────────────────────────────────
-WECOM_WEBHOOK_URL = 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=REDACTED_WECOM_KEY'
+WECOM_WEBHOOK_URL = os.environ.get('WECOM_WEBHOOK_URL', '').strip()
 
 def send_wecom(text):
+    if not WECOM_WEBHOOK_URL:
+        print('  ⚠️ WECOM_WEBHOOK_URL 未配置，跳过企业微信通知')
+        return
     try:
         payload = {"msgtype": "markdown", "markdown": {"content": text}}
         resp = requests.post(WECOM_WEBHOOK_URL, json=payload, timeout=15)
